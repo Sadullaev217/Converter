@@ -32,6 +32,12 @@ const SAME_LINE_PT = 2; // text whose tops differ by less than this sits on one 
 const ROW_GAP_RATIO = 1.25; // a table row starts when the gap is this much larger than the line spacing
 const MAX_LINE_SPACING = 1.45; // wrapped lines are at most this many text heights apart
 
+const CENTER_TOLERANCE_PT = 4; // how far a line's middle may be from the page's and still count as centred
+const MIN_CENTER_INDENT_PT = 12; // a centred line starts at least this far in from the left margin
+const FULL_LINE_RATIO = 0.85; // a centred line this wide has probably wrapped onto the next one
+const TOP_MARGIN_PT = 72; // top margin of the generated document
+const LINE_LEADING = 0.22; // space Word adds to each line, as a fraction of the font size
+
 const norm = (s) => s.replace(/\s+/g, " ").trim();
 const indentOf = (raw) => raw.match(/^ */)[0].length;
 const roundSize = (size) => Math.round(size * 2) / 2;
@@ -60,6 +66,15 @@ const take = (map, key) => {
   return queue && queue.length ? queue.shift() : null;
 };
 
+/** Takes the longest font line that `text` starts with. A line can arrive in pieces, as table cells always do. */
+function takePrefix(map, text) {
+  let best = "";
+  for (const [key, queue] of map) {
+    if (queue.length && key.length > best.length && text.startsWith(key)) best = key;
+  }
+  return best ? take(map, best) : null;
+}
+
 /** Joins geometry lines that share a baseline, so a table row reads as one line like it does in the layout text. */
 function joinVisualLines(geomLines) {
   const rows = [];
@@ -70,6 +85,9 @@ function joinVisualLines(geomLines) {
   }
   return rows.map((row) => ({
     text: row.sort((a, b) => a.xMin - b.xMin).map((l) => l.text).join(" "),
+    parts: row.map((l) => l.text),
+    xMin: row[0].xMin,
+    xMax: Math.max(...row.map((l) => l.xMax)),
     yMin: Math.min(...row.map((l) => l.yMin)),
     yMax: Math.max(...row.map((l) => l.yMax)),
   }));
@@ -78,8 +96,9 @@ function joinVisualLines(geomLines) {
 /**
  * Pairs each non-blank layout line with the font line and the geometry line
  * carrying the same text. Duplicates are consumed in order so repeated
- * lines stay aligned. Table rows get geometry but no font, because their
- * cells are separate font lines.
+ * lines stay aligned. Table rows get geometry but no `font`, because their
+ * cells are separate font lines. `style` is what the line looks like: its own
+ * font, or else that of its text after a bullet or of its first piece.
  */
 function annotatePages(pageTexts, layoutInfo) {
   return pageTexts.map((text, idx) => {
@@ -90,9 +109,13 @@ function annotatePages(pageTexts, layoutInfo) {
       const raw = rawLine.replace(/\s+$/, "");
       const clean = norm(raw);
       if (!clean) return { raw: "", text: "", blank: true };
-      return { raw, text: clean, blank: false, font: take(fontQueue, clean), geom: take(geomQueue, clean) };
+      const font = take(fontQueue, clean);
+      const geom = take(geomQueue, clean);
+      const marker = clean.match(BULLET_RE) || clean.match(NUMBERED_RE);
+      const style = font || (marker && take(fontQueue, marker[3])) || takePrefix(fontQueue, clean);
+      return { raw, text: clean, blank: false, font, geom, style };
     });
-    return { lines, height: info ? info.height : null, imageBoxes: info ? info.images : [] };
+    return { lines, width: info ? info.width : null, height: info ? info.height : null, imageBoxes: info ? info.images : [] };
   });
 }
 
@@ -178,6 +201,52 @@ function computeStats(pages) {
   };
 }
 
+/** The style covering the most text among `lines`, or null when none is known. */
+function commonStyle(lines) {
+  const chars = new Map();
+  for (const { style, text } of lines) {
+    if (!style) continue;
+    const key = JSON.stringify([style.family, roundSize(style.size), style.color, style.bold, style.italic]);
+    const entry = chars.get(key) || { style: { ...style, size: roundSize(style.size) }, count: 0 };
+    entry.count += text.length;
+    chars.set(key, entry);
+  }
+  let best = null;
+  for (const entry of chars.values()) if (!best || entry.count > best.count) best = entry;
+  return best && best.style;
+}
+
+/** Marks lines centred on their page. Table rows are left out because they have several parts. */
+function markCentered(pages) {
+  const single = (l) => !l.blank && !l.removed && l.geom && l.geom.parts.length === 1;
+  const lefts = pages.flatMap((p) => p.lines.filter(single).map((l) => l.geom.xMin));
+  if (!lefts.length) return;
+  const leftMargin = lefts.reduce((a, b) => Math.min(a, b));
+  for (const page of pages) {
+    if (!page.width) continue;
+    for (const line of page.lines.filter(single)) {
+      const { xMin, xMax } = line.geom;
+      const offCenter = Math.abs((xMin + xMax) / 2 - page.width / 2);
+      line.centered = offCenter <= CENTER_TOLERANCE_PT && xMin - leftMargin >= MIN_CENTER_INDENT_PT;
+      line.symmetric = offCenter <= CENTER_TOLERANCE_PT;
+      line.fullWidth = xMax - xMin >= FULL_LINE_RATIO * (page.width - 2 * leftMargin);
+    }
+  }
+}
+
+/** Document-wide styles: the body text and each heading level. Null without font data. */
+function buildTheme(pages, nodes, stats) {
+  if (!stats.hasFonts) return null;
+  const kept = pages.flatMap((p) => p.lines.filter((l) => !l.blank && !l.removed));
+  const body = commonStyle(kept.filter((l) => l.font && roundSize(l.font.size) === stats.bodySize && !l.font.mono)) || commonStyle(kept);
+  const headings = {};
+  for (const level of [1, 2, 3]) {
+    const style = commonStyle(nodes.filter((n) => n.type === "heading" && n.level === level));
+    if (style) headings[level] = style;
+  }
+  return { body, headings };
+}
+
 /** Heading level (1-3) for a font-annotated line, or null when it's body text. */
 function headingLevelForFont(font, text, stats) {
   const size = roundSize(font.size);
@@ -255,10 +324,11 @@ function processBlock(block, ctx) {
           level: seg.level,
           text: seg.lines.map((l) => l.text).join(" "),
           pageBreakBefore: false,
+          ...appearance(seg.lines),
         },
       ];
     } else if (seg.kind === "code") {
-      produced = [{ type: "code", lines: seg.lines.map((l) => l.raw) }];
+      produced = [{ type: "code", lines: seg.lines.map((l) => l.raw), style: commonStyle(seg.lines) }];
     } else {
       produced = splitTextRun(seg.lines).flatMap((run) => classifyTextRun(run, ctx));
     }
@@ -266,6 +336,42 @@ function processBlock(block, ctx) {
     nodes.push(...produced);
   }
   return nodes;
+}
+
+/** Style, alignment and vertical extent of a heading or paragraph made from `lines`. */
+function appearance(lines) {
+  const look = { style: commonStyle(lines) };
+  if (lines[lines.length - 1].centered) {
+    look.align = "center";
+    look.y = lines[0].geom.yMin;
+  }
+  const last = lines[lines.length - 1];
+  if (last.geom) look.yEnd = last.geom.yMax;
+  return look;
+}
+
+// Bold and italics are ignored: they often cover one line in the middle of a paragraph.
+const sameInk = (a, b) => !a || !b || (roundSize(a.size) === roundSize(b.size) && a.color === b.color);
+
+/**
+ * Joins wrapped lines into paragraphs, starting a new one where the size or
+ * colour changes. Each centred line is its own paragraph unless the one above
+ * it filled the width, whether or not that one looked centred by itself.
+ */
+function toParagraphs(lines) {
+  const groups = [];
+  let previous = null;
+  for (const line of lines) {
+    const group = groups[groups.length - 1];
+    const wrapsToCentered =
+      previous && previous.fullWidth && (previous.centered || (previous.symmetric && group.length === 1));
+    const joins =
+      previous && sameInk(line.style, previous.style) && (line.centered ? wrapsToCentered : !previous.centered);
+    if (joins) group.push(line);
+    else groups.push([line]);
+    previous = line;
+  }
+  return groups.map((group) => ({ type: "paragraph", text: group.map((l) => l.text).join(" "), ...appearance(group) }));
 }
 
 function lineType(raw) {
@@ -335,7 +441,9 @@ function classifyTextRun(lines, ctx) {
   }
 
   const tableRows = detectTable(lines);
-  if (tableRows) return [{ type: "table", rows: tableRows }];
+  if (tableRows) {
+    return [{ type: "table", rows: tableRows, headerStyle: lines[0].style, style: commonStyle(lines.slice(1)) }];
+  }
 
   const type = lineType(first.raw);
   if (type === "bullet" || type === "numbered") {
@@ -343,8 +451,7 @@ function classifyTextRun(lines, ctx) {
     return parseListBlock(lines, ctx.listIdRef.value);
   }
 
-  const text = lines.map((l) => l.text).join(" ");
-  return text ? [{ type: "paragraph", text }] : [];
+  return toParagraphs(lines);
 }
 
 function buildCalloutNode(match, lines) {
@@ -475,19 +582,19 @@ function parseListBlock(lines, listId) {
 
   const items = [];
   let current = null;
-  for (const raw of raws) {
+  for (const { raw, style } of lines) {
     const bulletMatch = raw.match(BULLET_RE);
     const numberedMatch = raw.match(NUMBERED_RE);
     if (bulletMatch) {
-      current = { type: "bullet", level: levelOf(bulletMatch[1].length), text: norm(bulletMatch[3]) };
+      current = { type: "bullet", level: levelOf(bulletMatch[1].length), text: norm(bulletMatch[3]), style };
       items.push(current);
     } else if (numberedMatch) {
-      current = { type: "numbered", level: levelOf(numberedMatch[1].length), text: norm(numberedMatch[3]), listId };
+      current = { type: "numbered", level: levelOf(numberedMatch[1].length), text: norm(numberedMatch[3]), listId, style };
       items.push(current);
     } else if (current) {
       current.text += ` ${norm(raw)}`;
     } else {
-      items.push({ type: "paragraph", text: norm(raw) });
+      items.push({ type: "paragraph", text: norm(raw), style });
     }
   }
   return items;
@@ -532,6 +639,22 @@ function placeImages(pageNodes, imageItems) {
   return out;
 }
 
+/**
+ * Keeps the vertical position of centred text such as a cover page: the space
+ * above it is the gap to the text before it, or to the top margin when it opens
+ * the document. Text after a picture or table just follows it.
+ */
+function spaceCenteredText(pageNodes, opensDocument) {
+  pageNodes.forEach((node, i) => {
+    if (node.align !== "center") return;
+    const previous = pageNodes[i - 1];
+    const above = previous ? previous.yEnd : opensDocument ? TOP_MARGIN_PT : undefined;
+    if (above === undefined) return;
+    const leading = LINE_LEADING * (node.style ? node.style.size : 0);
+    node.spaceBefore = Math.max(0, Math.round(node.y - above - leading));
+  });
+}
+
 /** Appends a table that continues from the previous page, recognised by its repeated header row. */
 function joinContinuedTable(nodes, pageNodes) {
   const last = nodes[nodes.length - 1];
@@ -569,6 +692,7 @@ function parseDocument(pageTexts, images, layoutInfo) {
   const pages = annotatePages(pageTexts, info);
   const removedLines = markRepeatedMargins(pages);
   const stats = computeStats(pages);
+  markCentered(pages);
   const ctx = { stats, listIdRef: { value: 0 } };
 
   let nodes = [];
@@ -584,6 +708,7 @@ function parseDocument(pageTexts, images, layoutInfo) {
         return { node: { type: "image", file: img.file }, top: box ? box.top : null };
       });
     pageNodes = placeImages(pageNodes, imageItems);
+    spaceCenteredText(pageNodes, idx === 0);
     nodes.push(...joinContinuedTable(nodes, pageNodes));
   });
 
@@ -592,7 +717,7 @@ function parseDocument(pageTexts, images, layoutInfo) {
     .forEach((img) => nodes.push({ type: "image", file: img.file }));
 
   nodes = finalizeCode(nodes);
-  return { nodes, stats: { removedLines, usedFonts: stats.hasFonts, bodySize: stats.bodySize } };
+  return { nodes, theme: buildTheme(pages, nodes, stats), stats: { removedLines, usedFonts: stats.hasFonts, bodySize: stats.bodySize } };
 }
 
 module.exports = {

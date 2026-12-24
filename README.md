@@ -24,7 +24,7 @@ input.pdf
    │
    ├─ pdfimages -png            → extract every embedded image + its source page
    ├─ pdftotext -layout          → per-page, layout-preserved text
-   ├─ pdftohtml -xml             → per-line font size / bold / family
+   ├─ pdftohtml -xml             → per-line font, size, colour, bold, italics
    ├─ pdftotext -bbox-layout     → per-line bounding boxes (points)
    │
    ▼
@@ -60,6 +60,13 @@ become headings, `- `/`* `/`1. ` prefixes become lists, consistent 2+-space
 column gaps become tables, `WARNING:` / `NOTE:` / `IMPORTANT:` / `TIP:` /
 `SCREENSHOT REQUIRED:` become colored callout boxes, and indented or fenced
 blocks become monospace code.
+
+The Word file uses the PDF's fonts, sizes and colours. The most common body and
+heading styles become the document's Word styles, so changing "Heading 1" in Word
+still changes every heading, and only text that looks different is formatted
+directly. Centred text such as a cover page keeps its line breaks and spacing. A
+colour is dropped if it would be unreadable on the new background, because dark
+page backgrounds are not reproduced.
 
 Running headers, footers and `Page N of M` lines that repeat across pages
 are detected and dropped so they don't leak into the body, and a logo
