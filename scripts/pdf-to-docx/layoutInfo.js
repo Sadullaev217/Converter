@@ -79,12 +79,12 @@ function parseHtmlXml(xml) {
   while ((m = pageRe.exec(xml))) {
     const body = m[2];
     const fontLines = [];
-    const textRe = /<text\b[^>]*\bfont="(\d+)"[^>]*>([\s\S]*?)<\/text>/g;
+    const textRe = /<text\b(?:[^>]*\bleft="(-?\d+)")?[^>]*\bfont="(\d+)"[^>]*>([\s\S]*?)<\/text>/g;
     let t;
     while ((t = textRe.exec(body))) {
-      const font = fonts.get(t[1]);
+      const font = fonts.get(t[2]);
       if (!font) continue;
-      const inner = t[2];
+      const inner = t[3];
       const text = decodeEntities(stripTags(inner)).replace(/\s+/g, " ").trim();
       if (!text) continue;
       const mostlyIn = (tag) => {
@@ -93,6 +93,7 @@ function parseHtmlXml(xml) {
       };
       fontLines.push({
         text,
+        xMin: t[1] === undefined ? undefined : parseInt(t[1], 10) / ZOOM,
         size: font.size,
         bold: BOLD_RE.test(font.family) || mostlyIn("b"),
         italic: ITALIC_RE.test(font.family) || mostlyIn("i"),
@@ -103,10 +104,11 @@ function parseHtmlXml(xml) {
     }
 
     const images = [];
-    const imgRe = /<image\b[^>]*\btop="(-?\d+)"[^>]*\bheight="(\d+)"/g;
+    const imgRe = /<image\b[^>]*\btop="(-?\d+)"[^>]*\bleft="(-?\d+)"[^>]*\bwidth="(\d+)"[^>]*\bheight="(\d+)"/g;
     let im;
     while ((im = imgRe.exec(body))) {
-      images.push({ top: parseInt(im[1], 10) / ZOOM, height: parseInt(im[2], 10) / ZOOM });
+      const [top, left, width, height] = im.slice(1, 5).map((v) => parseInt(v, 10) / ZOOM);
+      images.push({ top, left, width, height });
     }
 
     pages[parseInt(m[1], 10) - 1] = { fontLines, images };

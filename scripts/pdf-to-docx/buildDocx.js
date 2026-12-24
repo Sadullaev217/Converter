@@ -16,14 +16,19 @@ const {
   BorderStyle,
   LevelFormat,
   AlignmentType,
+  LineRuleType,
+  Header,
+  Footer,
+  PageNumber,
+  Tab,
+  TabStopType,
 } = require("docx");
 const { getPngSize } = require("./pngSize");
 
-// US Letter, 1" margins, in twentieths-of-a-point (DXA).
-const PAGE_WIDTH_DXA = 12240;
-const MARGIN_DXA = 1440;
-const CONTENT_WIDTH_DXA = PAGE_WIDTH_DXA - MARGIN_DXA * 2; // 9360
-const CONTENT_WIDTH_PX = Math.round((CONTENT_WIDTH_DXA * 96) / 1440); // 624
+// US Letter with 1" margins, in points. Used when the PDF's own page is unknown.
+const DEFAULT_PAGE = { width: 612, height: 792, left: 72, right: 72, top: 72, bottom: 72 };
+const PX_PER_PT = 96 / 72;
+const ALIGNMENTS = { left: AlignmentType.LEFT, center: AlignmentType.CENTER, right: AlignmentType.RIGHT };
 
 const HEADING_LEVELS = {
   1: HeadingLevel.HEADING_1,
@@ -78,8 +83,22 @@ function runProps(style, base, background) {
   return Object.fromEntries(Object.entries(full).filter(([key, value]) => value !== undefined && value !== inherited[key]));
 }
 
+const runningStyleId = (edge, index) => `Pdf${edge === "header" ? "Header" : "Footer"}${index + 1}`;
+
+/** A Word style per header and footer line. Page numbers take their look from it. */
+function runningStyles(running, base) {
+  return ["header", "footer"].flatMap((edge) =>
+    running[edge].map((line, i) => ({
+      id: runningStyleId(edge, i),
+      name: `PDF ${edge} ${i + 1}`,
+      basedOn: "Normal",
+      run: runProps(line.style, base),
+    })),
+  );
+}
+
 function themeStyles(theme) {
-  if (!theme) return undefined;
+  if (!theme) return {};
   const styles = { document: { run: runProps(theme.body) } };
   for (const [level, style] of Object.entries(theme.headings)) styles[`heading${level}`] = { run: runProps(style) };
   return { default: styles };
@@ -89,6 +108,22 @@ const NUMBERED_LIST_REFERENCE_PREFIX = "pdf-to-docx-numbered-list-";
 
 function numberedListReference(listId) {
   return `${NUMBERED_LIST_REFERENCE_PREFIX}${listId || 0}`;
+}
+
+const DEFAULT_MARKER = "•";
+
+function bulletReference(marker = DEFAULT_MARKER) {
+  return `pdf-to-docx-bullet-${marker.codePointAt(0)}`;
+}
+
+function buildBulletLevels(marker) {
+  return [0, 1, 2, 3].map((level) => ({
+    level,
+    format: LevelFormat.BULLET,
+    text: marker,
+    alignment: AlignmentType.START,
+    style: { paragraph: { indent: { left: 720 * (level + 1), hanging: 360 } } },
+  }));
 }
 
 function buildNumberingLevels() {
@@ -105,9 +140,11 @@ function buildNumberingLevels() {
   }));
 }
 
-/** `theme` comes from parseDocument(); null keeps Word's own default styles. */
-function buildDocument(nodes, theme) {
-  const children = nodes.flatMap((node) => renderNode(node, theme || { body: null, headings: {} }));
+/** `theme` and `layout` come from parseDocument(); without them Word's defaults are used. */
+function buildDocument(nodes, theme, layout) {
+  const page = layout || DEFAULT_PAGE;
+  const ctx = { ...(theme || { body: null, headings: {} }), contentWidth: page.width - page.left - page.right };
+  const children = nodes.flatMap((node) => renderNode(node, ctx));
 
   // Each distinct numbered-list block in the source PDF gets its own
   // numbering instance so unrelated lists each restart at "1." instead of
@@ -118,22 +155,22 @@ function buildDocument(nodes, theme) {
     if (node.type === "numbered") listIds.add(node.listId || 0);
   });
 
+  const markers = new Set(nodes.filter((n) => n.type === "bullet").map((n) => n.marker || DEFAULT_MARKER));
+
   return new Document({
-    styles: themeStyles(theme),
+    styles: { ...themeStyles(theme), paragraphStyles: page.running ? runningStyles(page.running, ctx.body) : [] },
     numbering: {
-      config: Array.from(listIds).map((listId) => ({
-        reference: numberedListReference(listId),
-        levels: buildNumberingLevels(),
-      })),
+      config: [
+        ...Array.from(listIds).map((listId) => ({
+          reference: numberedListReference(listId),
+          levels: buildNumberingLevels(),
+        })),
+        ...Array.from(markers).map((marker) => ({ reference: bulletReference(marker), levels: buildBulletLevels(marker) })),
+      ],
     },
     sections: [
       {
-        properties: {
-          page: {
-            size: { width: PAGE_WIDTH_DXA, height: 15840 },
-            margin: { top: MARGIN_DXA, bottom: MARGIN_DXA, left: MARGIN_DXA, right: MARGIN_DXA },
-          },
-        },
+        ...sectionProps(page, ctx),
         children,
       },
     ],
@@ -141,8 +178,65 @@ function buildDocument(nodes, theme) {
 
 }
 
-async function buildDocx(nodes, outputPath, theme) {
-  const buffer = await Packer.toBuffer(buildDocument(nodes, theme));
+/** Page setup plus the running header and footer. */
+function sectionProps(page, ctx) {
+  const running = page.running || { header: [], footer: [] };
+  const margin = Object.fromEntries(["top", "bottom", "left", "right"].map((side) => [side, twips(page[side])]));
+  if (running.headerDistance !== undefined) margin.header = twips(running.headerDistance);
+  if (running.footerDistance !== undefined) margin.footer = twips(running.footerDistance);
+
+  const build = (Type, edge) => {
+    const lines = running[edge];
+    const paragraph = (line) => runningParagraph(line, runningStyleId(edge, lines.indexOf(line)), ctx);
+    const every = lines.map(paragraph);
+    const first = lines.filter((line) => line.onFirstPage).map(paragraph);
+    return {
+      default: every.length ? new Type({ children: every }) : undefined,
+      first: running.differentFirstPage && first.length ? new Type({ children: first }) : undefined,
+    };
+  };
+  return {
+    properties: {
+      titlePage: running.differentFirstPage || undefined,
+      page: {
+        size: { width: twips(page.width), height: twips(page.height) },
+        margin,
+        pageNumbers: running.firstNumber !== undefined && running.firstNumber !== 1 ? { start: running.firstNumber } : undefined,
+      },
+    },
+    headers: build(Header, "header"),
+    footers: build(Footer, "footer"),
+  };
+}
+
+/** One header or footer line. Text on both sides is set apart with tab stops. */
+function runningParagraph({ parts }, styleId, ctx) {
+  const FIELDS = { page: PageNumber.CURRENT, pages: PageNumber.TOTAL_PAGES };
+  const toRun = (child) => new TextRun({ children: [child] });
+  const content = (part) => part.fields.map((f) => toRun(typeof f === "string" ? f : FIELDS[f.field]));
+  if (parts.length === 1) {
+    return new Paragraph({ style: styleId, alignment: ALIGNMENTS[parts[0].align], children: content(parts[0]) });
+  }
+  const tabStops = [];
+  const children = [];
+  for (const part of parts) {
+    if (part.align !== "left") {
+      const center = part.align === "center";
+      tabStops.push({
+        type: center ? TabStopType.CENTER : TabStopType.RIGHT,
+        position: twips(center ? ctx.contentWidth / 2 : ctx.contentWidth),
+      });
+      children.push(toRun(new Tab()));
+    } else if (children.length) {
+      children.push(toRun(" "));
+    }
+    children.push(...content(part));
+  }
+  return new Paragraph({ style: styleId, tabStops, children });
+}
+
+async function buildDocx(nodes, outputPath, theme, layout) {
+  const buffer = await Packer.toBuffer(buildDocument(nodes, theme, layout));
   fs.writeFileSync(outputPath, buffer);
 }
 
@@ -150,11 +244,24 @@ function textRun(node, base) {
   return new TextRun({ text: node.text, ...runProps(node.style, base) });
 }
 
-/** Alignment and spacing for headings and paragraphs. */
+/** "At least" keeps the PDF's line spacing without cutting off larger text added later. */
+function lineSpacing(node) {
+  return node.linePitch ? { line: twips(node.linePitch), lineRule: LineRuleType.AT_LEAST } : {};
+}
+
+function outerSpacing(node) {
+  const spacing = {};
+  if (node.spaceBefore !== undefined) spacing.before = twips(node.spaceBefore);
+  if (node.spaceAfter !== undefined) spacing.after = twips(node.spaceAfter);
+  return spacing;
+}
+
+/** Alignment, spacing and indent of a text node. */
 function layoutProps(node) {
   return {
     alignment: node.align === "center" ? AlignmentType.CENTER : undefined,
-    spacing: node.spaceBefore ? { before: twips(node.spaceBefore) } : undefined,
+    spacing: { ...outerSpacing(node), ...lineSpacing(node) },
+    indent: node.indent && { left: twips(node.indent.left), hanging: twips(node.indent.hanging) },
   };
 }
 
@@ -176,7 +283,8 @@ function renderNode(node, theme) {
     case "bullet":
       return [
         new Paragraph({
-          bullet: { level: node.level || 0 },
+          numbering: { reference: bulletReference(node.marker), level: node.level || 0 },
+          ...layoutProps(node),
           children: [textRun(node, theme.body)],
         }),
       ];
@@ -185,6 +293,7 @@ function renderNode(node, theme) {
       return [
         new Paragraph({
           numbering: { reference: numberedListReference(node.listId), level: node.level || 0 },
+          ...layoutProps(node),
           children: [textRun(node, theme.body)],
         }),
       ];
@@ -196,10 +305,10 @@ function renderNode(node, theme) {
       return buildCodeBlock(node);
 
     case "callout":
-      return [buildCallout(node)];
+      return [buildCallout(node, theme)];
 
     case "image":
-      return buildImage(node);
+      return buildImage(node, theme);
 
     default:
       return [];
@@ -216,11 +325,14 @@ function buildTable(node, theme) {
   const headerRun = { bold: true, ...runProps(node.headerStyle, theme.body, TABLE_HEADER_FILL) };
   const cellRun = runProps(node.style, theme.body);
   const colCount = node.rows[0].length;
-  const widths = distributeWidths(CONTENT_WIDTH_DXA, colCount);
+  const widths = node.columnWidths ? node.columnWidths.map(twips) : distributeWidths(twips(theme.contentWidth), colCount);
+  const tableWidth = widths.reduce((a, b) => a + b, 0);
+  const padding = node.cellPadding && { x: twips(node.cellPadding.x), y: twips(node.cellPadding.y) };
 
   const rows = node.rows.map(
     (cells, rowIdx) =>
       new TableRow({
+        tableHeader: rowIdx === 0,
         children: cells.map(
           (cellText, colIdx) =>
             new TableCell({
@@ -231,6 +343,7 @@ function buildTable(node, theme) {
                   : undefined,
               children: [
                 new Paragraph({
+                  spacing: lineSpacing(node),
                   children: [new TextRun({ text: cellText, ...(rowIdx === 0 ? headerRun : cellRun) })],
                 }),
               ],
@@ -240,7 +353,15 @@ function buildTable(node, theme) {
   );
 
   return new Table({
-    width: { size: CONTENT_WIDTH_DXA, type: WidthType.DXA },
+    width: { size: tableWidth, type: WidthType.DXA },
+    indent: node.indent ? { size: twips(node.indent), type: WidthType.DXA } : undefined,
+    margins: padding && {
+      marginUnitType: WidthType.DXA,
+      top: padding.y,
+      bottom: padding.y,
+      left: padding.x,
+      right: padding.x,
+    },
     columnWidths: widths,
     borders: TABLE_BORDERS,
     rows,
@@ -261,23 +382,28 @@ function buildCodeBlock(node) {
           left: border,
           right: border,
         },
-        spacing: { before: 0, after: 0 },
+        spacing: {
+          before: i === 0 ? twips(node.spaceBefore || 0) : 0,
+          after: i === lines.length - 1 ? twips(node.spaceAfter || 0) : 0,
+          ...lineSpacing(node),
+        },
         children: [new TextRun({ text: line.length ? line : " ", ...run })],
       }),
   );
 }
 
-function buildCallout(node) {
+function buildCallout(node, { contentWidth }) {
+  const width = twips(contentWidth);
   const style = CALLOUT_STYLES[node.kind] || CALLOUT_STYLES.note;
   const border = { style: BorderStyle.SINGLE, size: 6, color: style.border };
   return new Table({
-    width: { size: CONTENT_WIDTH_DXA, type: WidthType.DXA },
-    columnWidths: [CONTENT_WIDTH_DXA],
+    width: { size: width, type: WidthType.DXA },
+    columnWidths: [width],
     rows: [
       new TableRow({
         children: [
           new TableCell({
-            width: { size: CONTENT_WIDTH_DXA, type: WidthType.DXA },
+            width: { size: width, type: WidthType.DXA },
             shading: { type: ShadingType.CLEAR, fill: style.fill, color: "auto" },
             borders: { top: border, bottom: border, left: border, right: border },
             children: [
@@ -295,18 +421,22 @@ function buildCallout(node) {
   });
 }
 
-function buildImage(node) {
+function buildImage(node, { contentWidth }) {
   try {
     const data = fs.readFileSync(node.file);
     const { width, height } = getPngSize(data);
     if (!width || !height) return [];
 
-    const targetWidth = Math.min(width, CONTENT_WIDTH_PX);
-    const targetHeight = Math.round(height * (targetWidth / width));
+    // The size it had on the PDF page, or its own size, scaled down to fit.
+    const shown = node.width && node.height ? { width: node.width * PX_PER_PT, height: node.height * PX_PER_PT } : { width, height };
+    const scale = Math.min(1, (contentWidth * PX_PER_PT) / shown.width);
+    const targetWidth = Math.round(shown.width * scale);
+    const targetHeight = Math.round(shown.height * scale);
 
     return [
       new Paragraph({
-        alignment: AlignmentType.CENTER,
+        alignment: ALIGNMENTS[node.align || "center"],
+        spacing: outerSpacing(node),
         children: [
           new ImageRun({
             type: "png",

@@ -29,7 +29,7 @@ input.pdf
    │
    ▼
 parser (scripts/pdf-to-docx/parseDocument.js)
-   → strips repeated headers/footers and page numbers
+   → moves repeated headers/footers and page numbers out of the body
    → flat document model: headings, paragraphs, bullet/numbered lists,
      tables, code blocks, callout boxes, images — in reading order, with
      images placed between the paragraphs they sat between in the PDF
@@ -68,9 +68,14 @@ directly. Centred text such as a cover page keeps its line breaks and spacing. A
 colour is dropped if it would be unreadable on the new background, because dark
 page backgrounds are not reproduced.
 
-Running headers, footers and `Page N of M` lines that repeat across pages
-are detected and dropped so they don't leak into the body, and a logo
-repeated in the header/footer of every page is dropped the same way. A PDF
+Page size, margins, line spacing, the gaps between blocks, list indents, table
+column widths and picture sizes are measured on the PDF page. Only the right edge
+of a table is estimated, from its text, because the PDF text tools don't report
+table borders.
+
+Lines that repeat across pages become Word's own header and footer, with live
+page numbers. A cover page without them stays without. A logo repeated on every
+page is dropped. A PDF
 with no extractable text layer (a scan) is detected and the tool prints a
 warning. The CLI only embeds the page images; the web app can run OCR on them.
 
@@ -363,7 +368,7 @@ Notes / further hardening:
 
 - `scripts/pdf-to-docx.js` — CLI entry point for the PDF → DOCX rebuild tool
 - `scripts/pdf-to-docx/` — its modules: `checkDeps` (tool resolution),
-  `extractImages`, `extractText`, `layoutInfo` (font/geometry), `parseDocument`
+  `extractImages`, `extractText`, `layoutInfo` (font/geometry), `pageLayout` (measurements), `parseDocument`
   (the document model), `buildDocx` (docx-js assembly), `verify`, `cli`
 - `tests/` — `node:test` unit + golden e2e tests, with `fixtures/`
 - `backend/app.py` — Flask API and conversion engines

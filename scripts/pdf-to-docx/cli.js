@@ -98,14 +98,14 @@ async function main() {
     }
 
     console.log("Parsing document structure");
-    const { nodes, theme, stats } = parseDocument(pageTexts, images, layoutInfo);
+    const { nodes, theme, layout, stats } = parseDocument(pageTexts, images, layoutInfo);
     console.log(
       `  ${nodes.length} block(s); headings via ${stats.usedFonts ? "font sizes" : "text heuristics"}` +
         (stats.removedLines ? `; removed ${stats.removedLines} header/footer line(s)` : ""),
     );
 
     console.log(`Assembling .docx -> ${outputPath}`);
-    await buildDocx(nodes, outputPath, theme);
+    await buildDocx(nodes, outputPath, theme, layout);
 
     if (!verify) {
       // Nothing worth keeping without verification images.

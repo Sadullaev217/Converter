@@ -23,8 +23,8 @@ node scripts/pdf-to-docx.js examples/sample.pdf examples/sample.docx
 - **The code block** is monospace with background shading.
 - **Callouts** (`WARNING:`, `SCREENSHOT REQUIRED:`) are bordered, colored boxes.
 - **The screenshot** lands inline next to the paragraph it followed in the PDF.
-- **The running header and `Page N of 3` footer are gone** — stripped as
-  repeated page furniture.
+- **The running header and `Page N of 3` footer** are Word's own header and footer,
+  so the page numbers update when the document changes.
 
 ### Rendered output
 

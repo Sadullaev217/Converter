@@ -15,6 +15,8 @@
  * technical documents - not exotic multi-column layouts.
  */
 
+const { alignmentOf, measurePage, measureRunningLines, measureTable, measureSpacing, measureIndents } = require("./pageLayout");
+
 const BULLET_RE = /^(\s*)([-*•▪●○‣])\s+(.*)$/;
 const NUMBERED_RE = /^(\s*)(\d+)[.)]\s+(.*)$/;
 const CALLOUT_WORDS = "WARNING|CAUTION|IMPORTANT|NOTE|TIP|SCREENSHOT REQUIRED";
@@ -35,8 +37,6 @@ const MAX_LINE_SPACING = 1.45; // wrapped lines are at most this many text heigh
 const CENTER_TOLERANCE_PT = 4; // how far a line's middle may be from the page's and still count as centred
 const MIN_CENTER_INDENT_PT = 12; // a centred line starts at least this far in from the left margin
 const FULL_LINE_RATIO = 0.85; // a centred line this wide has probably wrapped onto the next one
-const TOP_MARGIN_PT = 72; // top margin of the generated document
-const LINE_LEADING = 0.22; // space Word adds to each line, as a fraction of the font size
 
 const norm = (s) => s.replace(/\s+/g, " ").trim();
 const indentOf = (raw) => raw.match(/^ */)[0].length;
@@ -85,7 +85,7 @@ function joinVisualLines(geomLines) {
   }
   return rows.map((row) => ({
     text: row.sort((a, b) => a.xMin - b.xMin).map((l) => l.text).join(" "),
-    parts: row.map((l) => l.text),
+    parts: row,
     xMin: row[0].xMin,
     xMax: Math.max(...row.map((l) => l.xMax)),
     yMin: Math.min(...row.map((l) => l.yMin)),
@@ -123,10 +123,18 @@ function annotatePages(pageTexts, layoutInfo) {
 // Stage 2: running headers/footers and page numbers
 // ---------------------------------------------------------------------------
 
+/** True when `line` and the one below it start text at two or more of the same positions, like a table's header row. */
+function isTableRowAbove(line, below) {
+  if (!line.geom || !below || !below.geom) return false;
+  const shared = line.geom.parts.filter((a) => below.geom.parts.some((b) => Math.abs(a.xMin - b.xMin) < SAME_LINE_PT));
+  return shared.length >= 2;
+}
+
 /**
  * Marks lines that are page furniture as removed: page numbers in the first
  * or last two lines of a page, and lines in those positions that repeat
- * (digits ignored) on at least 60% of pages. Returns how many were removed.
+ * (digits ignored) on at least 60% of pages. A table's header row repeats too
+ * but belongs to the table. Returns how many were removed.
  */
 function markRepeatedMargins(pages) {
   const keyOf = (t) => t.toLowerCase().replace(/\d+/g, "#");
@@ -135,7 +143,9 @@ function markRepeatedMargins(pages) {
     // Top and bottom margin windows, capped so they never overlap on a
     // short page (which would wrongly pull body lines into the margins).
     const window = Math.min(2, Math.floor(content.length / 2));
-    return new Set([...content.slice(0, window), ...content.slice(content.length - window)]);
+    return new Set(
+      content.filter((l, i) => (i < window || i >= content.length - window) && !isTableRowAbove(l, content[i + 1])),
+    );
   });
 
   const pagesWithKey = new Map();
@@ -149,8 +159,11 @@ function markRepeatedMargins(pages) {
   let removed = 0;
   marginsPerPage.forEach((margins) => {
     margins.forEach((line) => {
-      if (PAGE_NUMBER_RE.test(line.text) || pagesWithKey.get(keyOf(line.text)) >= threshold) {
+      const key = keyOf(line.text);
+      const repeats = pagesWithKey.get(key) >= threshold;
+      if (PAGE_NUMBER_RE.test(line.text) || repeats) {
         line.removed = true;
+        if (repeats) line.runningKey = key;
         removed += 1;
       }
     });
@@ -315,7 +328,6 @@ function processBlock(block, ctx) {
 
   const nodes = [];
   for (const seg of segments) {
-    const y = firstY(seg.lines);
     let produced;
     if (seg.kind === "heading" && seg.lines.length <= MAX_HEADING_LINES) {
       produced = [
@@ -324,30 +336,24 @@ function processBlock(block, ctx) {
           level: seg.level,
           text: seg.lines.map((l) => l.text).join(" "),
           pageBreakBefore: false,
+          source: seg.lines,
           ...appearance(seg.lines),
         },
       ];
     } else if (seg.kind === "code") {
-      produced = [{ type: "code", lines: seg.lines.map((l) => l.raw), style: commonStyle(seg.lines) }];
+      produced = [{ type: "code", lines: seg.lines.map((l) => l.raw), style: commonStyle(seg.lines), source: seg.lines }];
     } else {
       produced = splitTextRun(seg.lines).flatMap((run) => classifyTextRun(run, ctx));
     }
-    if (produced.length) produced[0].y = y;
+    for (const node of produced) node.y = firstY(node.source || []);
     nodes.push(...produced);
   }
   return nodes;
 }
 
-/** Style, alignment and vertical extent of a heading or paragraph made from `lines`. */
+/** Style and alignment of a heading or paragraph made from `lines`. */
 function appearance(lines) {
-  const look = { style: commonStyle(lines) };
-  if (lines[lines.length - 1].centered) {
-    look.align = "center";
-    look.y = lines[0].geom.yMin;
-  }
-  const last = lines[lines.length - 1];
-  if (last.geom) look.yEnd = last.geom.yMax;
-  return look;
+  return { style: commonStyle(lines), align: lines[lines.length - 1].centered ? "center" : undefined };
 }
 
 // Bold and italics are ignored: they often cover one line in the middle of a paragraph.
@@ -371,7 +377,7 @@ function toParagraphs(lines) {
     else groups.push([line]);
     previous = line;
   }
-  return groups.map((group) => ({ type: "paragraph", text: group.map((l) => l.text).join(" "), ...appearance(group) }));
+  return groups.map((group) => ({ type: "paragraph", text: group.map((l) => l.text).join(" "), source: group, ...appearance(group) }));
 }
 
 function lineType(raw) {
@@ -440,9 +446,11 @@ function classifyTextRun(lines, ctx) {
     }
   }
 
-  const tableRows = detectTable(lines);
-  if (tableRows) {
-    return [{ type: "table", rows: tableRows, headerStyle: lines[0].style, style: commonStyle(lines.slice(1)) }];
+  const table = readTable(lines);
+  if (table) {
+    const { rows, isRowStart } = table;
+    const measured = measureTable(lines, isRowStart, rows[0].length, ctx.page, ctx.stats.bodySize);
+    return [{ type: "table", rows, headerStyle: lines[0].style, style: commonStyle(lines.slice(1)), source: lines, ...measured }];
   }
 
   const type = lineType(first.raw);
@@ -466,7 +474,7 @@ function buildCalloutNode(match, lines) {
           ? "tip"
           : "note";
   const text = [match[2], ...lines.slice(1).map((l) => l.text)].filter(Boolean).join(" ");
-  return { type: "callout", kind, label, text };
+  return { type: "callout", kind, label, text, source: lines };
 }
 
 /**
@@ -496,9 +504,10 @@ function rowStartsFromGaps(lines, hasEmptyCells) {
  * character position. Rows come from line spacing when geometry is available.
  * Otherwise an empty left cell means the line above wrapped, and so does a
  * short lowercase left cell if the table has wrapped lines at all.
- * Returns an array of row arrays, or null when it isn't tabular.
+ * Returns { rows, isRowStart } with a flag per non-blank line, or null when it
+ * isn't tabular.
  */
-function detectTable(lines) {
+function readTable(lines) {
   const content = lines.filter((l) => l.raw.trim());
   const raws = content.map((l) => l.raw.replace(/\s+$/, ""));
   if (raws.length < 2) return null;
@@ -531,10 +540,11 @@ function detectTable(lines) {
     return left !== "" && !looksWrapped;
   };
 
+  const isRowStart = cellsPerLine.map(startsRow);
   const rows = [];
   cellsPerLine.forEach((cells, i) => {
-    if (startsRow(cells, i)) {
-      rows.push(cells);
+    if (isRowStart[i]) {
+      rows.push([...cells]);
       return;
     }
     const last = rows[rows.length - 1];
@@ -544,8 +554,10 @@ function detectTable(lines) {
   });
 
   const solidRows = rows.filter((r) => r.filter(Boolean).length >= 2).length;
-  return rows.length >= 2 && solidRows >= 2 ? rows : null;
+  return rows.length >= 2 && solidRows >= 2 ? { rows, isRowStart } : null;
 }
+
+const detectTable = (lines) => readTable(lines)?.rows ?? null;
 
 /** Text-only heading guess, used when no font data is available. */
 function headingLevelFromText(rawLine) {
@@ -582,19 +594,21 @@ function parseListBlock(lines, listId) {
 
   const items = [];
   let current = null;
-  for (const { raw, style } of lines) {
+  for (const line of lines) {
+    const { raw, style } = line;
     const bulletMatch = raw.match(BULLET_RE);
     const numberedMatch = raw.match(NUMBERED_RE);
     if (bulletMatch) {
-      current = { type: "bullet", level: levelOf(bulletMatch[1].length), text: norm(bulletMatch[3]), style };
+      current = { type: "bullet", marker: bulletMatch[2], level: levelOf(bulletMatch[1].length), text: norm(bulletMatch[3]), style, source: [line] };
       items.push(current);
     } else if (numberedMatch) {
-      current = { type: "numbered", level: levelOf(numberedMatch[1].length), text: norm(numberedMatch[3]), listId, style };
+      current = { type: "numbered", level: levelOf(numberedMatch[1].length), text: norm(numberedMatch[3]), listId, style, source: [line] };
       items.push(current);
     } else if (current) {
       current.text += ` ${norm(raw)}`;
+      current.source.push(line);
     } else {
-      items.push({ type: "paragraph", text: norm(raw), style });
+      items.push({ type: "paragraph", text: norm(raw), style, source: [line] });
     }
   }
   return items;
@@ -639,22 +653,6 @@ function placeImages(pageNodes, imageItems) {
   return out;
 }
 
-/**
- * Keeps the vertical position of centred text such as a cover page: the space
- * above it is the gap to the text before it, or to the top margin when it opens
- * the document. Text after a picture or table just follows it.
- */
-function spaceCenteredText(pageNodes, opensDocument) {
-  pageNodes.forEach((node, i) => {
-    if (node.align !== "center") return;
-    const previous = pageNodes[i - 1];
-    const above = previous ? previous.yEnd : opensDocument ? TOP_MARGIN_PT : undefined;
-    if (above === undefined) return;
-    const leading = LINE_LEADING * (node.style ? node.style.size : 0);
-    node.spaceBefore = Math.max(0, Math.round(node.y - above - leading));
-  });
-}
-
 /** Appends a table that continues from the previous page, recognised by its repeated header row. */
 function joinContinuedTable(nodes, pageNodes) {
   const last = nodes[nodes.length - 1];
@@ -662,6 +660,11 @@ function joinContinuedTable(nodes, pageNodes) {
   if (last?.type !== "table" || first?.type !== "table") return pageNodes;
   if (last.rows[0].join("\n") !== first.rows[0].join("\n")) return pageNodes;
   last.rows.push(...first.rows.slice(1));
+  // The last column was measured from its text, so the part with longer lines is closer to the real width.
+  if (last.columnWidths && first.columnWidths) {
+    const end = last.columnWidths.length - 1;
+    last.columnWidths[end] = Math.max(last.columnWidths[end], first.columnWidths[end]);
+  }
   return pageNodes.slice(1);
 }
 
@@ -693,11 +696,13 @@ function parseDocument(pageTexts, images, layoutInfo) {
   const removedLines = markRepeatedMargins(pages);
   const stats = computeStats(pages);
   markCentered(pages);
-  const ctx = { stats, listIdRef: { value: 0 } };
+  const page = info ? measurePage(pages, stats.bodySize) : null;
+  const layout = page && { ...page, running: measureRunningLines(pages, page) };
+  const ctx = { stats, page, listIdRef: { value: 0 } };
 
-  let nodes = [];
+  const nodesByPage = [];
   pages.forEach((page, idx) => {
-    let pageNodes = groupIntoBlocks(page.lines).flatMap((block) => processBlock(block, ctx));
+    const pageNodes = groupIntoBlocks(page.lines).flatMap((block) => processBlock(block, ctx));
     if (idx > 0) applyPageBreak(pageNodes[0], pages[idx - 1]);
 
     const pageNo = idx + 1;
@@ -705,19 +710,26 @@ function parseDocument(pageTexts, images, layoutInfo) {
       .filter((img) => img.page === pageNo)
       .map((img) => {
         const box = page.imageBoxes.length === img.pageImageCount ? page.imageBoxes[img.ordinal] : null;
-        return { node: { type: "image", file: img.file }, top: box ? box.top : null };
+        const align = box && layout ? alignmentOf({ xMin: box.left, xMax: box.left + box.width }, layout) : undefined;
+        return { node: { type: "image", file: img.file, ...box, align }, top: box ? box.top : null };
       });
-    pageNodes = placeImages(pageNodes, imageItems);
-    spaceCenteredText(pageNodes, idx === 0);
-    nodes.push(...joinContinuedTable(nodes, pageNodes));
+    nodesByPage.push(placeImages(pageNodes, imageItems));
   });
+
+  if (layout) {
+    measureSpacing(nodesByPage, layout, stats.bodySize);
+    measureIndents(nodesByPage.flat(), layout);
+  }
+  let nodes = [];
+  for (const pageNodes of nodesByPage) nodes.push(...joinContinuedTable(nodes, pageNodes));
 
   images
     .filter((img) => img.page === null || img.page === undefined)
     .forEach((img) => nodes.push({ type: "image", file: img.file }));
 
   nodes = finalizeCode(nodes);
-  return { nodes, theme: buildTheme(pages, nodes, stats), stats: { removedLines, usedFonts: stats.hasFonts, bodySize: stats.bodySize } };
+  for (const node of nodes) delete node.source;
+  return { nodes, theme: buildTheme(pages, nodes, stats), layout, stats: { removedLines, usedFonts: stats.hasFonts, bodySize: stats.bodySize } };
 }
 
 module.exports = {
