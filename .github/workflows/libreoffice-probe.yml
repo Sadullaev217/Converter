@@ -39,16 +39,19 @@ jobs:
           PY
       - name: Convert inside 512 MB
         run: |
+          say() { echo "$*"; R="$R$*; "; }
           docker run -d --name app --memory 512m --memory-swap 512m --cpus ${{ matrix.cpus }} -e WEB_CONCURRENCY=1 -e PORT=10000 -p 10000:10000 converter
-          s=$(date +%s); until curl -fsS localhost:10000/api/formats >/dev/null 2>&1; do sleep 1; [ $(( $(date +%s) - s )) -gt 280 ] && break; done; echo "started after $(( $(date +%s) - s )) s"
-          docker exec app sh -c 'cat /sys/fs/cgroup/memory.current' | awk '{print "idle MB", $1/1048576}'
+          s=$(date +%s); until curl -fsS localhost:10000/api/formats >/dev/null 2>&1; do sleep 1; [ $(( $(date +%s) - s )) -gt 280 ] && break; done
+          say "cpus ${{ matrix.cpus }}: started after $(( $(date +%s) - s ))s, image $(docker images converter --format '{{.Size}}')"
+          say "idle $(( $(docker exec app cat /sys/fs/cgroup/memory.current) / 1048576 ))MB"
           cp examples/sample.docx b.docx
           for f in a.docx b.docx a.pptx a.xlsx a.pptx; do
             docker cp -q $f app:/tmp/$f
             s=$(date +%s)
-            docker exec app sh -c "mkdir -p /tmp/o && timeout 280 soffice -env:UserInstallation=file:///tmp/p\$\$ --headless --convert-to pdf --outdir /tmp/o /tmp/$f >/tmp/log 2>&1; echo exit \$?; tail -2 /tmp/log" || true
-            echo "$f took $(( $(date +%s) - s )) s"
+            r=$(docker exec app sh -c "mkdir -p /tmp/o && timeout 280 soffice -env:UserInstallation=file:///tmp/p\$\$ --headless --convert-to pdf --outdir /tmp/o /tmp/$f >/tmp/log 2>&1; echo \$?") || true
+            say "$f exit $r in $(( $(date +%s) - s ))s"
           done
-          docker exec app ls -la /tmp/o || true
-          docker exec app sh -c 'cat /sys/fs/cgroup/memory.peak; cat /sys/fs/cgroup/memory.events' || true
-          docker inspect app --format 'running={{.State.Running}} oom={{.State.OOMKilled}}'
+          say "peak $(( $(docker exec app cat /sys/fs/cgroup/memory.peak) / 1048576 ))MB, $(docker exec app cat /sys/fs/cgroup/memory.events | tr '\n' ' ')"
+          say "$(docker exec app sh -c 'ls /tmp/o | tr "\n" " "')"
+          say "$(docker inspect app --format 'running={{.State.Running}} oom={{.State.OOMKilled}}')"
+          echo "::notice::$R"
