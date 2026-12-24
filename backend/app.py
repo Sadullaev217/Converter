@@ -41,6 +41,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
 from ai_fallback import ai_convert
+import pdf_tools
 
 app = Flask(__name__, static_folder="../frontend", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", 25)) * 1024 * 1024
@@ -250,6 +251,141 @@ def download(filename):
     if not path.exists():
         return jsonify({"error": "File not found or expired"}), 404
     return send_file(path, as_attachment=True)
+
+
+# ---------------- PDF toolkit ----------------
+
+def _save_pdf_uploads(files):
+    """Validate each upload is a .pdf and save it under a fresh job id.
+    Returns (job_id, [saved_paths]). Raises ValueError on a bad extension."""
+    job_id = str(uuid.uuid4())[:8]
+    saved = []
+    for i, f in enumerate(files):
+        if ext_of(f.filename or "") != "pdf":
+            raise ValueError(f"'{f.filename}' is not a .pdf file")
+        p = UPLOAD_DIR / f"{job_id}_{i}.pdf"
+        f.save(p)
+        saved.append(p)
+    return job_id, saved
+
+
+def _download_payload(out_path):
+    return jsonify({"job_id": out_path.stem, "download_url": f"/api/download/{out_path.name}"})
+
+
+@app.route("/api/pdf/merge", methods=["POST"])
+def pdf_merge():
+    cleanup_dir(OUTPUT_DIR)
+    cleanup_dir(UPLOAD_DIR)
+    files = request.files.getlist("files")
+    if len(files) < 2:
+        return jsonify({"error": "Upload at least 2 PDF files to merge"}), 400
+    saved = None
+    try:
+        job_id, saved = _save_pdf_uploads(files)
+        out = pdf_tools.merge_pdfs(saved, OUTPUT_DIR / f"{job_id}.pdf")
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Merge failed: {e}"}), 500
+    finally:
+        _cleanup_paths(saved)
+    return _download_payload(out)
+
+
+@app.route("/api/pdf/split", methods=["POST"])
+def pdf_split():
+    cleanup_dir(OUTPUT_DIR)
+    cleanup_dir(UPLOAD_DIR)
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    saved = None
+    try:
+        ranges = _parse_ranges(request.form.get("ranges", ""))
+        job_id, saved = _save_pdf_uploads([request.files["file"]])
+        out = pdf_tools.split_pdf(saved[0], OUTPUT_DIR / f"{job_id}.zip", ranges)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Split failed: {e}"}), 500
+    finally:
+        _cleanup_paths(saved)
+    return _download_payload(out)
+
+
+@app.route("/api/pdf/rotate", methods=["POST"])
+def pdf_rotate():
+    cleanup_dir(OUTPUT_DIR)
+    cleanup_dir(UPLOAD_DIR)
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    try:
+        angle = int(request.form.get("angle", 90))
+    except ValueError:
+        return jsonify({"error": "angle must be an integer"}), 400
+    saved = None
+    try:
+        job_id, saved = _save_pdf_uploads([request.files["file"]])
+        out = pdf_tools.rotate_pdf(saved[0], OUTPUT_DIR / f"{job_id}.pdf", angle)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Rotate failed: {e}"}), 500
+    finally:
+        _cleanup_paths(saved)
+    return _download_payload(out)
+
+
+@app.route("/api/pdf/compress", methods=["POST"])
+def pdf_compress():
+    cleanup_dir(OUTPUT_DIR)
+    cleanup_dir(UPLOAD_DIR)
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    saved = None
+    try:
+        job_id, saved = _save_pdf_uploads([request.files["file"]])
+        out, before, after = pdf_tools.compress_pdf(saved[0], OUTPUT_DIR / f"{job_id}.pdf")
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Compress failed: {e}"}), 500
+    finally:
+        _cleanup_paths(saved)
+    saved_pct = round((1 - after / before) * 100, 1) if before else 0
+    return jsonify({
+        "job_id": out.stem,
+        "download_url": f"/api/download/{out.name}",
+        "before_bytes": before,
+        "after_bytes": after,
+        "saved_percent": saved_pct,
+    })
+
+
+def _cleanup_paths(paths):
+    for p in paths or []:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _parse_ranges(raw):
+    """Parse '1-3,5,8-10' into [(1,3),(5,5),(8,10)]; empty -> None (per-page)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    ranges = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, _, b = part.partition("-")
+            ranges.append((int(a), int(b)))
+        else:
+            ranges.append((int(part), int(part)))
+    return ranges or None
 
 
 # ---------------- Conversion engines ----------------
