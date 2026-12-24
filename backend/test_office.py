@@ -6,8 +6,10 @@ always run in CI.
 
 import http.server
 import io
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -133,12 +135,16 @@ class WrongFilesTest(TempDirTest):
             office.to_pdf(self.tmp / "bomb.docx", self.tmp / "out.pdf")
 
 
-class QueueTest(TempDirTest):
-    def test_waiting_too_long_is_reported_as_busy(self):
-        docx.Document().save(self.tmp / "a.docx")
-        with mock.patch.object(office, "QUEUE_SECONDS", 0.05), office._one_at_a_time:
-            with self.assertRaises(office.Busy):
-                office.to_pdf(self.tmp / "a.docx", self.tmp / "a.pdf")
+class TimeoutTest(TempDirTest):
+    def test_a_program_that_hangs_is_stopped_with_everything_it_started(self):
+        child = "import sys, time; open(sys.argv[1], 'w').close(); time.sleep(3); open(sys.argv[2], 'w').close()"
+        parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', *sys.argv[1:]])"
+        started, survived = self.tmp / "started", self.tmp / "survived"
+        with mock.patch.object(office, "TIMEOUT_SECONDS", 1.5), self.assertRaisesRegex(ValueError, "too long"):
+            office._run([sys.executable, "-c", parent, child, str(started), str(survived)])
+        time.sleep(2.5)
+        self.assertTrue(started.exists())
+        self.assertFalse(survived.exists())
 
 
 @unittest.skipUnless(office.available(), "LibreOffice is not installed; runs in CI")

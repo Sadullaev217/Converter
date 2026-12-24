@@ -24,5 +24,3 @@ services:
         value: "60 per hour;10 per minute"
       # NOTE: GEMINI_API_KEY is intentionally unset, so the AI fallback
       # (which executes generated code) stays disabled on the public instance.
-      # Leave WEB_CONCURRENCY unset: each extra worker could start its own
-      # LibreOffice, and two do not fit in 512 MB.

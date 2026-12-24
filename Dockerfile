@@ -51,7 +51,7 @@ ENV PORT=5050 \
     PYTHONUNBUFFERED=1
 EXPOSE 5050
 
-# gunicorn imports backend/app.py's `app`. One worker process, so that its lock
-# really allows only one LibreOffice at a time; the threads keep the page and
-# health checks responsive while a conversion runs.
-CMD ["sh", "-c", "exec gunicorn --chdir backend app:app --bind 0.0.0.0:${PORT:-5050} --workers ${WEB_CONCURRENCY:-1} --threads 8 --timeout 120"]
+# gunicorn imports backend/app.py's `app`. It must stay at one worker process:
+# jobs are kept in its memory. The threads keep the page and status checks
+# responsive while conversions run.
+CMD ["sh", "-c", "exec gunicorn --chdir backend app:app --bind 0.0.0.0:${PORT:-5050} --workers 1 --threads 8 --timeout 120"]

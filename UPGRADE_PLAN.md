@@ -3,7 +3,7 @@
 Goal: close the feature gap with Smallpdf / iLovePDF / CloudConvert while keeping
 the app runnable on a free host.
 
-Remaining gaps vs competitors: no audio or video, no background jobs, no accounts.
+Remaining gaps vs competitors: no audio or video, no accounts.
 
 ---
 
@@ -35,10 +35,13 @@ instance has, so it only makes sense on a paid host.
 
 ---
 
-## Phase 3 — product / platform
+## Phase 3: background jobs done
 
-- **Async jobs**: move conversion off the request thread (RQ + Redis, or a
-  thread pool + `GET /api/job/<id>`), so large files don't hit the gunicorn
-  timeout. Needed before promoting heavy formats.
-- **Accounts + history + storage**: optional. S3-style storage with expiry,
-  per-user history. Only if this becomes more than a portfolio piece.
+- Conversions run as jobs (`backend/jobs.py`) on threads inside the server, and
+  the page shows progress and survives a reload. Redis was not needed for one
+  server process.
+- API reference: done in Phase 1.
+
+Accounts and stored history are not started. They need a database, password
+handling and paid storage, and the page already keeps a list of recent downloads
+in the browser. They only make sense if this becomes more than a portfolio piece.

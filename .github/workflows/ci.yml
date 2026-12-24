@@ -63,10 +63,20 @@ jobs:
           for name in docx pptx xlsx; do cp /tmp/out.$name /tmp/office.$name; convert /tmp/office.$name pdf; head -c5 /tmp/out.pdf | grep -q '%PDF-'; done
           echo '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><text y="9">a</text></svg>' > /tmp/a.svg
           convert /tmp/a.svg jpg
-          # Four documents at once must queue up instead of running out of memory.
-          for i in 1 2 3 4; do curl -sS -m 280 -F file=@/tmp/office.docx -F target_format=pdf localhost:10000/api/convert > /tmp/q$i & done; wait
-          grep -L download_url /tmp/q? | xargs -r cat
-          test "$(cat /tmp/q? | grep -c download_url)" -eq 4
+          # Background jobs of every kind at once must queue up instead of running out of memory.
+          urls=""
+          for job in "/tmp/office.docx pdf" "/tmp/office.pptx pdf" "/tmp/office.docx pdf" "tests/fixtures/sample.pdf docx" "tests/fixtures/sample.pdf pptx" "tests/fixtures/sample.pdf xlsx"; do
+            set -- $job
+            urls="$urls $(curl -fsS -F "file=@$1" -F "target_format=$2" -F background=1 localhost:10000/api/convert | jq -r .status_url)"
+          done
+          start=$(date +%s)
+          for url in $urls; do
+            until state=$(curl -fsS -m 10 "localhost:10000$url" | jq -r .status); [ "$state" = done ] || [ "$state" = failed ]; do
+              [ $(( $(date +%s) - start )) -lt 200 ] || break; sleep 1
+            done
+            [ "$state" = done ] || { echo "::error::$url ended as $state"; exit 1; }
+          done
+          report="${report}6 jobs at once: $(( $(date +%s) - start ))s; "
           docker inspect app --format 'running={{.State.Running}} oom={{.State.OOMKilled}}' | grep 'running=true oom=false'
           docker exec app sh -c 'grep "oom_kill 0" /sys/fs/cgroup/memory.events'
           echo "::notice::${report}peak memory $(( $(docker exec app cat /sys/fs/cgroup/memory.peak) / 1048576 )) MB"

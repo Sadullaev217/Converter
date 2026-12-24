@@ -4,9 +4,9 @@ import io
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
-import threading
 import zipfile
 from pathlib import Path
 
@@ -32,14 +32,10 @@ _SOFFICE_FALLBACKS = [
     r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
 ]
 TIMEOUT_SECONDS = int(os.environ.get("OFFICE_TIMEOUT_SECONDS", 240))
-QUEUE_SECONDS = 60
 MAX_UNPACKED_BYTES = 300 * 1024 * 1024
 
 # A file inside each format that shows it is what its extension says.
 _MAIN_PART = {"docx": "word/", "pptx": "ppt/", "xlsx": "xl/", "odt": "content.xml", "odp": "content.xml", "ods": "content.xml"}
-
-# One conversion at a time: each takes about 200 MB, and a free host has 512.
-_one_at_a_time = threading.Lock()
 
 # Uploaded documents are untrusted: no macros, and no fetching of linked files or web addresses.
 _PROFILE_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -49,10 +45,6 @@ _PROFILE_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
 </oor:items>
 """
-
-
-class Busy(Exception):
-    """Another document is being converted and the wait was too long."""
 
 
 def _find_soffice():
@@ -65,6 +57,22 @@ SOFFICE = _find_soffice()
 
 def available() -> bool:
     return SOFFICE is not None
+
+
+def _run(args) -> str:
+    """Runs a program and returns its output. soffice starts a second process that
+    does the work, so on a timeout the whole group has to be stopped."""
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               errors="replace", start_new_session=True)
+    try:
+        return process.communicate(timeout=TIMEOUT_SECONDS)[0]
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+        process.communicate()
+        raise ValueError("This document takes too long to convert") from None
 
 
 def _check_document(path: Path) -> None:
@@ -81,24 +89,20 @@ def _check_document(path: Path) -> None:
 
 
 def to_pdf(src_path: Path, out_path: Path) -> None:
-    """Converts an office document to PDF, keeping layout, fonts, images and tables."""
+    """Converts an office document to PDF, keeping layout, fonts, images and tables.
+    Takes about 200 MB, so callers go through the "office" lane in jobs.py."""
     _check_document(src_path)
-    if not _one_at_a_time.acquire(timeout=QUEUE_SECONDS):
-        raise Busy
-    try:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            profile = Path(tmp) / "profile"
-            (profile / "user").mkdir(parents=True)
-            (profile / "user" / "registrymodifications.xcu").write_text(_PROFILE_SETTINGS, encoding="utf-8")
-            args = [SOFFICE, f"-env:UserInstallation={profile.as_uri()}", "--headless",
-                    "--convert-to", "pdf", "--outdir", tmp, str(src_path)]
-            result = subprocess.run(args, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
-            produced = Path(tmp) / f"{src_path.stem}.pdf"
-            if result.returncode != 0 or not produced.exists():
-                raise RuntimeError(f"LibreOffice failed: {(result.stderr or result.stdout).strip()}")
-            shutil.move(str(produced), str(out_path))
-    finally:
-        _one_at_a_time.release()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        profile = Path(tmp) / "profile"
+        (profile / "user").mkdir(parents=True)
+        (profile / "user" / "registrymodifications.xcu").write_text(_PROFILE_SETTINGS, encoding="utf-8")
+        args = [SOFFICE, f"-env:UserInstallation={profile.as_uri()}", "--headless",
+                "--convert-to", "pdf", "--outdir", tmp, str(src_path)]
+        output = _run(args)
+        produced = Path(tmp) / f"{src_path.stem}.pdf"
+        if not produced.exists():
+            raise RuntimeError(f"LibreOffice failed: {output.strip()}")
+        shutil.move(str(produced), str(out_path))
 
 
 # ---------------- PDF -> Excel ----------------

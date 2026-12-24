@@ -10,6 +10,9 @@ pair, and the result is saved for download. The engines live in:
   ocr.py        scanned PDFs and photos of text          [Tesseract in PyMuPDF]
   pdf_tools.py  merge, split, rotate, compress           [PyMuPDF]
   scripts/pdf-to-docx.js  PDF -> Word                    [Poppler, docx-js]
+
+Conversions run as jobs (jobs.py). A request waits for its job, or gets the
+job's id at once when it asks for background=1.
 """
 
 import os
@@ -21,7 +24,7 @@ import subprocess
 from pathlib import Path
 
 import tempfile
-from flask import Flask, request, send_file, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import fitz  # PyMuPDF
 import docx
@@ -30,6 +33,7 @@ from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
 from ai_fallback import ai_convert
 import images
+import jobs
 import ocr
 import office
 import pdf_tools
@@ -70,9 +74,9 @@ OUTPUT_DIR = Path(tempfile.gettempdir()) / "converter_outputs"
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 
+MAX_BATCH_FILES = int(os.environ.get("MAX_BATCH_FILES", 20))
 # On ephemeral hosts (Render etc.) converted files pile up in a temp dir;
 # drop anything older than this so the disk doesn't slowly fill.
-MAX_BATCH_FILES = int(os.environ.get("MAX_BATCH_FILES", 20))
 OUTPUT_TTL_SECONDS = int(os.environ.get("OUTPUT_TTL_SECONDS", 3600))
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -128,15 +132,74 @@ def too_large(_e):
     return jsonify({"error": f"File too large (limit is {limit_mb} MB)"}), 413
 
 
+class BatchFailed(ValueError):
+    """No file of a batch could be converted. `details` has the reason for each."""
+
+    def __init__(self, details):
+        super().__init__("No files could be converted")
+        self.details = details
+
+
 def error_for_user(e: Exception):
-    """(message, status) for a failed conversion. ValueErrors are written for the
+    """(payload, status) for a failed conversion. ValueErrors are written for the
     user; library errors can contain server paths, so those only go to the log."""
+    if isinstance(e, BatchFailed):
+        return {"error": str(e), "details": e.details}, 400
     if isinstance(e, ValueError):
-        return str(e), 400
-    if isinstance(e, office.Busy):
-        return "The server is busy with other documents, please try again in a minute", 503
+        return {"error": str(e)}, 400
     app.logger.error("Conversion failed", exc_info=e)
-    return "This file could not be processed. It may be damaged or not really of this type.", 422
+    return {"error": "This file could not be processed. It may be damaged or not really of this type."}, 422
+
+
+def bad_request(message):
+    return jsonify({"error": message}), 400
+
+
+def new_id() -> str:
+    """Whoever knows a result's name can download it, so names must not be guessable."""
+    return uuid.uuid4().hex
+
+
+def result_of(out_path: Path, **extra) -> dict:
+    return {"job_id": out_path.stem, "download_url": f"/api/download/{out_path.name}", **extra}
+
+
+def run_job(work, uploads, lane="general"):
+    """Runs `work(job)` as a job and deletes `uploads` afterwards. Answers with the
+    result, or right away with the job's id when the request has background=1."""
+
+    def task(job):
+        try:
+            return work(job)
+        finally:
+            _cleanup_paths(uploads)
+
+    try:
+        job = jobs.submit(task, lane, error_for_user)
+    except jobs.Full:
+        _cleanup_paths(uploads)
+        return jsonify({"error": "The server is busy, please try again in a few minutes"}), 503
+    if request.form.get("background") == "1":
+        return jsonify({"job_id": job.id, "status_url": f"/api/job/{job.id}"}), 202
+    job.finished.wait()
+    return jsonify(job.payload), job.code
+
+
+@app.route("/api/job/<job_id>", methods=["GET"])
+def job_status(job_id):
+    job = jobs.get(job_id)
+    if job is None:
+        return jsonify({"error": "This conversion is no longer known. The server may have restarted."}), 404
+    answer = {"job_id": job.id, "status": job.status}
+    if job.status == "queued":
+        answer["ahead"] = jobs.ahead_of(job)
+    elif job.status == "running" and job.total:
+        answer.update(done=job.done, total=job.total)
+    elif job.status == "done":
+        answer["result"] = job.payload
+    elif job.status == "failed":
+        answer.update(job.payload)
+    return jsonify(answer)
 
 
 @app.errorhandler(429)
@@ -165,57 +228,40 @@ def convert():
     cleanup_dir(UPLOAD_DIR)
 
     if "file" not in request.files:
-        return jsonify({"error": "No file uploaded"}), 400
-
+        return bad_request("No file uploaded")
     file = request.files["file"]
     target_format = request.form.get("target_format", "").lower().strip()
     if not target_format:
-        return jsonify({"error": "No target_format specified"}), 400
-
+        return bad_request("No target_format specified")
     source_ext = ext_of(file.filename or "")
     if not SAFE_EXT_RE.match(source_ext) or not SAFE_EXT_RE.match(target_format):
-        return jsonify({"error": "Invalid file extension or target_format"}), 400
-    route_key = (source_ext, target_format)
+        return bad_request("Invalid file extension or target_format")
 
-    job_id = str(uuid.uuid4())[:8]
-    src_path = UPLOAD_DIR / f"{job_id}.{source_ext}"
+    builtin = (source_ext, target_format) in SUPPORTED_ROUTES
+    if not builtin and not os.environ.get("GEMINI_API_KEY"):
+        return bad_request(f"Conversion {source_ext} -> {target_format} not supported, and "
+                           "GEMINI_API_KEY is not set so the AI fallback is unavailable.")
+
+    file_id = new_id()
+    src_path = UPLOAD_DIR / f"{file_id}.{source_ext}"
     file.save(src_path)
 
-    if route_key in SUPPORTED_ROUTES:
-        try:
-            out_path = run_builtin_conversion(src_path, job_id, source_ext, target_format)
-        except Exception as e:
-            message, status = error_for_user(e)
-            return jsonify({"error": message}), status
-        finally:
-            src_path.unlink(missing_ok=True)
+    def work(_job):
+        if builtin:
+            out_path = run_builtin_conversion(src_path, file_id, source_ext, target_format)
+            return result_of(out_path, method="builtin")
+        out_path = OUTPUT_DIR / f"{file_id}.{target_format}"
+        success, message = ai_convert(src_path, source_ext, target_format, out_path)
+        if not success:
+            raise ValueError(f"AI fallback failed: {message}")
+        return result_of(out_path, method="ai_fallback")
 
-        return jsonify({
-            "job_id": job_id,
-            "download_url": f"/api/download/{out_path.name}",
-            "method": "builtin"
-        })
+    return run_job(work, [src_path], lane_for([source_ext], target_format))
 
-    # No hardcoded engine for this pair -> try the AI fallback
-    if not os.environ.get("GEMINI_API_KEY"):
-        src_path.unlink(missing_ok=True)
-        return jsonify({
-            "error": f"Conversion {source_ext} -> {target_format} not supported, and "
-                     f"GEMINI_API_KEY is not set so the AI fallback is unavailable.",
-        }), 400
 
-    out_path = OUTPUT_DIR / f"{job_id}.{target_format}"
-    success, message = ai_convert(src_path, source_ext, target_format, out_path)
-    src_path.unlink(missing_ok=True)
-
-    if not success:
-        return jsonify({"error": f"AI fallback failed: {message}"}), 500
-
-    return jsonify({
-        "job_id": job_id,
-        "download_url": f"/api/download/{out_path.name}",
-        "method": "ai_fallback"
-    })
+def lane_for(source_exts, target_format) -> str:
+    uses_office = any(SUPPORTED_ROUTES.get((ext, target_format)) == "office_to_pdf" for ext in source_exts)
+    return "office" if uses_office else "general"
 
 
 @app.route("/api/convert/batch", methods=["POST"])
@@ -231,53 +277,46 @@ def convert_batch():
 
     files = [f for f in request.files.getlist("files") if f and f.filename]
     if not files:
-        return jsonify({"error": "No files uploaded"}), 400
+        return bad_request("No files uploaded")
     if len(files) > MAX_BATCH_FILES:
-        return jsonify({"error": f"Too many files (limit is {MAX_BATCH_FILES})"}), 400
+        return bad_request(f"Too many files (limit is {MAX_BATCH_FILES})")
     target_format = request.form.get("target_format", "").lower().strip()
     if not SAFE_EXT_RE.match(target_format):
-        return jsonify({"error": "Invalid or missing target_format"}), 400
+        return bad_request("Invalid or missing target_format")
 
-    batch_id = str(uuid.uuid4())[:8]
-    out_path = OUTPUT_DIR / f"{batch_id}.zip"
-    used_names = set()
-    errors = []
-    converted = 0
-
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for i, f in enumerate(files):
-            source_ext = ext_of(f.filename or "")
-            stem = _safe_stem(f.filename, i)
-            if not SAFE_EXT_RE.match(source_ext):
-                errors.append(f"{f.filename}: invalid file extension")
-                continue
-            item_id = f"{batch_id}_{i}"
-            src = UPLOAD_DIR / f"{item_id}.{source_ext}"
+    batch_id = new_id()
+    items = []  # (name, extension, saved path or None when the extension is unusable)
+    for i, f in enumerate(files):
+        source_ext = ext_of(f.filename)
+        src = UPLOAD_DIR / f"{batch_id}_{i}.{source_ext}" if SAFE_EXT_RE.match(source_ext) else None
+        if src:
             f.save(src)
-            try:
-                produced = run_builtin_conversion(src, item_id, source_ext, target_format)
-                # Use the real output suffix: pdf -> png yields a .zip of pages.
-                arcname = _unique_name(f"{stem}{produced.suffix}", used_names)
-                zf.write(produced, arcname)
-                converted += 1
-                _cleanup_paths([produced])
-            except Exception as e:
-                errors.append(f"{f.filename}: {error_for_user(e)[0]}")
-            finally:
-                src.unlink(missing_ok=True)
-        if errors:
-            zf.writestr("_errors.txt", "\n".join(errors))
+        items.append((f.filename, source_ext, src))
 
-    if converted == 0:
-        out_path.unlink(missing_ok=True)
-        return jsonify({"error": "No files could be converted", "details": errors}), 400
+    def work(job):
+        out_path = OUTPUT_DIR / f"{batch_id}.zip"
+        used_names, errors = set(), []
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i, (name, source_ext, src) in enumerate(items):
+                job.progress(i, len(items))
+                try:
+                    if src is None:
+                        raise ValueError("invalid file extension")
+                    produced = run_builtin_conversion(src, f"{batch_id}_{i}", source_ext, target_format)
+                    # Use the real output suffix: pdf -> png yields a .zip of pages.
+                    zf.write(produced, _unique_name(f"{_safe_stem(name, i)}{produced.suffix}", used_names))
+                    _cleanup_paths([produced])
+                except Exception as e:
+                    errors.append(f"{name}: {error_for_user(e)[0]['error']}")
+            if errors:
+                zf.writestr("_errors.txt", "\n".join(errors))
+        if len(errors) == len(items):
+            out_path.unlink(missing_ok=True)
+            raise BatchFailed(errors)
+        return result_of(out_path, converted=len(items) - len(errors), failed=len(errors))
 
-    return jsonify({
-        "job_id": batch_id,
-        "download_url": f"/api/download/{out_path.name}",
-        "converted": converted,
-        "failed": len(errors),
-    })
+    uploads = [src for _, _, src in items if src]
+    return run_job(work, uploads, lane_for([ext for _, ext, _ in items], target_format))
 
 
 def _safe_stem(filename: str, index: int) -> str:
@@ -303,120 +342,89 @@ def _unique_name(name: str, used: set) -> str:
 
 @app.route("/api/download/<filename>", methods=["GET"])
 def download(filename):
-    path = OUTPUT_DIR / filename
-    if not path.exists():
+    if not (OUTPUT_DIR / filename).is_file():
         return jsonify({"error": "File not found or expired"}), 404
-    return send_file(path, as_attachment=True)
+    return send_from_directory(OUTPUT_DIR, filename, as_attachment=True)
 
 
 # ---------------- PDF toolkit ----------------
 
-def _save_pdf_uploads(files):
-    """Validate each upload is a .pdf and save it under a fresh job id.
-    Returns (job_id, [saved_paths]). Raises ValueError on a bad extension."""
+def pdf_job(files, suffix, tool):
+    """Saves the uploaded PDFs and runs `tool(paths, out_path)`, which may return extra result fields."""
+    cleanup_dir(OUTPUT_DIR)
+    cleanup_dir(UPLOAD_DIR)
     for f in files:
         if ext_of(f.filename or "") != "pdf":
-            raise ValueError(f"'{f.filename}' is not a .pdf file")
-    job_id = str(uuid.uuid4())[:8]
-    saved = []
-    for i, f in enumerate(files):
-        p = UPLOAD_DIR / f"{job_id}_{i}.pdf"
-        f.save(p)
-        saved.append(p)
-    return job_id, saved
+            return bad_request(f"'{f.filename}' is not a .pdf file" if f.filename else "No file uploaded")
+    file_id = new_id()
+    paths = [UPLOAD_DIR / f"{file_id}_{i}.pdf" for i in range(len(files))]
+    for f, path in zip(files, paths):
+        f.save(path)
 
+    def work(_job):
+        out_path = OUTPUT_DIR / f"{file_id}{suffix}"
+        return result_of(out_path, **(tool(paths, out_path) or {}))
 
-def _download_payload(out_path):
-    return jsonify({"job_id": out_path.stem, "download_url": f"/api/download/{out_path.name}"})
+    return run_job(work, paths)
 
 
 @app.route("/api/pdf/merge", methods=["POST"])
 @rate_limited
 def pdf_merge():
-    cleanup_dir(OUTPUT_DIR)
-    cleanup_dir(UPLOAD_DIR)
     files = request.files.getlist("files")
     if len(files) < 2:
-        return jsonify({"error": "Upload at least 2 PDF files to merge"}), 400
-    saved = None
-    try:
-        job_id, saved = _save_pdf_uploads(files)
-        out = pdf_tools.merge_pdfs(saved, OUTPUT_DIR / f"{job_id}.pdf")
-    except Exception as e:
-        message, status = error_for_user(e)
-        return jsonify({"error": message}), status
-    finally:
-        _cleanup_paths(saved)
-    return _download_payload(out)
+        return bad_request("Upload at least 2 PDF files to merge")
+
+    def merge(paths, out_path):
+        pdf_tools.merge_pdfs(paths, out_path)
+
+    return pdf_job(files, ".pdf", merge)
 
 
 @app.route("/api/pdf/split", methods=["POST"])
 @rate_limited
 def pdf_split():
-    cleanup_dir(OUTPUT_DIR)
-    cleanup_dir(UPLOAD_DIR)
     if "file" not in request.files:
-        return jsonify({"error": "No file uploaded"}), 400
-    saved = None
+        return bad_request("No file uploaded")
     try:
         ranges = _parse_ranges(request.form.get("ranges", ""))
-        job_id, saved = _save_pdf_uploads([request.files["file"]])
-        out = pdf_tools.split_pdf(saved[0], OUTPUT_DIR / f"{job_id}.zip", ranges)
-    except Exception as e:
-        message, status = error_for_user(e)
-        return jsonify({"error": message}), status
-    finally:
-        _cleanup_paths(saved)
-    return _download_payload(out)
+    except ValueError as e:
+        return bad_request(str(e))
+
+    def split(paths, out_path):
+        pdf_tools.split_pdf(paths[0], out_path, ranges)
+
+    return pdf_job([request.files["file"]], ".zip", split)
 
 
 @app.route("/api/pdf/rotate", methods=["POST"])
 @rate_limited
 def pdf_rotate():
-    cleanup_dir(OUTPUT_DIR)
-    cleanup_dir(UPLOAD_DIR)
     if "file" not in request.files:
-        return jsonify({"error": "No file uploaded"}), 400
+        return bad_request("No file uploaded")
     try:
         angle = int(request.form.get("angle", 90))
     except ValueError:
-        return jsonify({"error": "angle must be an integer"}), 400
-    saved = None
-    try:
-        job_id, saved = _save_pdf_uploads([request.files["file"]])
-        out = pdf_tools.rotate_pdf(saved[0], OUTPUT_DIR / f"{job_id}.pdf", angle)
-    except Exception as e:
-        message, status = error_for_user(e)
-        return jsonify({"error": message}), status
-    finally:
-        _cleanup_paths(saved)
-    return _download_payload(out)
+        return bad_request("angle must be an integer")
+
+    def rotate(paths, out_path):
+        pdf_tools.rotate_pdf(paths[0], out_path, angle)
+
+    return pdf_job([request.files["file"]], ".pdf", rotate)
 
 
 @app.route("/api/pdf/compress", methods=["POST"])
 @rate_limited
 def pdf_compress():
-    cleanup_dir(OUTPUT_DIR)
-    cleanup_dir(UPLOAD_DIR)
     if "file" not in request.files:
-        return jsonify({"error": "No file uploaded"}), 400
-    saved = None
-    try:
-        job_id, saved = _save_pdf_uploads([request.files["file"]])
-        out, before, after = pdf_tools.compress_pdf(saved[0], OUTPUT_DIR / f"{job_id}.pdf")
-    except Exception as e:
-        message, status = error_for_user(e)
-        return jsonify({"error": message}), status
-    finally:
-        _cleanup_paths(saved)
-    saved_pct = round((1 - after / before) * 100, 1) if before else 0
-    return jsonify({
-        "job_id": out.stem,
-        "download_url": f"/api/download/{out.name}",
-        "before_bytes": before,
-        "after_bytes": after,
-        "saved_percent": saved_pct,
-    })
+        return bad_request("No file uploaded")
+
+    def compress(paths, out_path):
+        _, before, after = pdf_tools.compress_pdf(paths[0], out_path)
+        saved = round((1 - after / before) * 100, 1) if before else 0
+        return {"before_bytes": before, "after_bytes": after, "saved_percent": saved}
+
+    return pdf_job([request.files["file"]], ".pdf", compress)
 
 
 def _cleanup_paths(paths):

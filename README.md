@@ -241,6 +241,7 @@ variable:
 | `PORT` | `5050` | API port. |
 | `MAX_UPLOAD_MB` | `25` | Upload size limit; oversized uploads get a clean 413. |
 | `MAX_BATCH_FILES` | `20` | Most files accepted in one batch. |
+| `MAX_WAITING_JOBS` | `30` | Most jobs waiting at once; further ones get a 503. |
 | `RATE_LIMITS` | `60 per hour;10 per minute` | Conversions allowed per visitor. Empty turns limits off. |
 | `TESSDATA_PREFIX` | found automatically | Folder with Tesseract language data. Without it, OCR is off. |
 | `OFFICE_TIMEOUT_SECONDS` | `240` | Longest time LibreOffice may take for one document. |
@@ -265,6 +266,21 @@ status. Results are deleted after an hour.
 | `POST /api/pdf/split` | `file`, optional `ranges` such as `1-3,5` |
 | `POST /api/pdf/rotate` | `file`, `angle` (a multiple of 90) |
 | `POST /api/pdf/compress` | `file` |
+| `GET /api/job/<id>` | none; the state of a background job |
+
+A request normally stays open until the result is ready. For long conversions,
+add `background=1` to any of the POST requests. The answer then comes at once,
+with status 202 and a `status_url` to ask for the state:
+
+| `status` | Other fields |
+|---|---|
+| `queued` | `ahead`: how many jobs come first |
+| `running` | `done` and `total` for a batch |
+| `done` | `result`: what the request would have returned |
+| `failed` | `error` |
+
+The web page works this way, so it can show progress and pick up a running
+conversion after a reload.
 
 ```bash
 curl -F file=@report.pdf -F target_format=docx http://127.0.0.1:5050/api/convert
@@ -294,8 +310,12 @@ The whole app runs as one Docker container: Flask serves the API and the page,
 and runs Node and LibreOffice when a conversion needs them. It fits a free
 instance. In CI, with 512 MB of memory and a tenth of a CPU, an office document
 takes about 10 seconds. Only one LibreOffice runs at a time and other requests
-wait for it, because two would not fit in memory. For the same reason, leave
-`WEB_CONCURRENCY` unset on a small instance.
+wait for it, because two would not fit in memory. Two other conversions can run
+next to it.
+
+Jobs are kept in the memory of the server process. That needs no database or
+queue service, but it means there can be only one process, and that running
+conversions are lost when the server restarts.
 
 On Render:
 
@@ -331,8 +351,8 @@ Notes / further hardening:
   that takes ~30s to wake. Upgrade the plan to keep it warm.
 - Converted files live on the container's ephemeral disk. For durability or
   horizontal scaling, swap to S3-style object storage with expiry.
-- Conversion is **synchronous** inside the request. For large files or heavy
-  load, move it to a queue (Celery + Redis, or BullMQ).
+- To run several server processes, the jobs would have to move to a shared queue
+  (RQ or Celery with Redis).
 - **Video/audio** could follow the same routing pattern with an `ffmpeg` engine.
 
 ## Files
@@ -344,6 +364,7 @@ Notes / further hardening:
 - `tests/` — `node:test` unit + golden e2e tests, with `fixtures/`
 - `backend/app.py` — Flask API and conversion engines
 - `backend/pdf_tools.py` — merge, split, rotate, compress
+- `backend/jobs.py` — background jobs
 - `backend/office.py` — office documents to PDF, PDF to PowerPoint and Excel
 - `backend/images.py` — image formats
 - `backend/ocr.py` — OCR for scanned PDFs and images

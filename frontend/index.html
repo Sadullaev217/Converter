@@ -141,6 +141,9 @@
 const $ = (id) => document.getElementById(id);
 const HISTORY_KEY = "converter.history";
 const HISTORY_TTL_MS = 60 * 60 * 1000; // the server deletes results after an hour
+const JOB_KEY = "converter.job"; // the conversion this tab is waiting for, so a reload can pick it up
+const POLL_MS = 1000;
+const MAX_FAILED_POLLS = 30;
 
 let mode = "convert";
 let files = [];
@@ -285,25 +288,85 @@ function summary(data) {
   return "Done.";
 }
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function rememberJob(job) {
+  try {
+    if (job) sessionStorage.setItem(JOB_KEY, JSON.stringify(job));
+    else sessionStorage.removeItem(JOB_KEY);
+  } catch { /* private mode */ }
+}
+
+function progressText(job) {
+  if (job.status === "queued") {
+    return job.ahead ? `Waiting for ${job.ahead} other conversion${job.ahead > 1 ? "s" : ""}…` : "Starting…";
+  }
+  return job.total ? `Converting file ${job.done + 1} of ${job.total}…` : "Converting…";
+}
+
+const failure = (data, status) =>
+  new Error([data.error || `Server error (${status})`, ...(data.details || [])].join(" · "));
+
+/** Asks for the job's status until it ends. A short loss of connection does no harm. */
+async function waitForJob(url) {
+  for (let failed = 0; ; ) {
+    let res, data;
+    try {
+      res = await fetch(url);
+      data = await res.json();
+      failed = 0;
+    } catch (e) {
+      failed += 1;
+      if (failed > MAX_FAILED_POLLS) throw e;
+      setStatus("Connection lost, trying again…");
+      await wait(POLL_MS * 2);
+      continue;
+    }
+    if (!res.ok || data.status === "failed") throw failure(data, res.status);
+    if (data.status === "done") return data.result;
+    const text = progressText(data);
+    if ($("status").textContent !== text) setStatus(text);
+    await wait(POLL_MS);
+  }
+}
+
+/** Follows a job to its end. `start` returns { url, name, label }. */
+async function follow(start) {
+  busy = true;
+  render();
+  try {
+    const job = await start();
+    rememberJob(job);
+    const data = await waitForJob(job.url);
+    setStatus(summary(data), "success", el("a", { href: data.download_url, textContent: "Download" }));
+    saveHistory([{ name: job.name, label: job.label, url: data.download_url, at: Date.now() }, ...loadHistory()]);
+  } catch (e) {
+    setStatus(e instanceof TypeError ? "Cannot reach the server. Check your connection." : e.message, "error");
+  } finally {
+    rememberJob(null);
+    busy = false;
+    render();
+  }
+}
+
+function resumeJob() {
+  let job = null;
+  try { job = JSON.parse(sessionStorage.getItem(JOB_KEY)); } catch { /* private mode */ }
+  if (job && String(job.url).startsWith("/api/job/")) follow(async () => job);
+}
+
 async function run() {
   const request = buildRequest();
   if (!request) return;
   const name = files.length > 1 ? `${files.length} files` : files[0].name;
-  busy = true;
-  setStatus(files.length > 1 ? `Working on ${files.length} files…` : "Working…");
-  render();
-  try {
+  request.body.append("background", "1");
+  setStatus("Uploading…");
+  await follow(async () => {
     const res = await fetch(request.url, { method: "POST", body: request.body });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error([data.error || `Server error (${res.status})`, ...(data.details || [])].join(" · "));
-    setStatus(summary(data), "success", el("a", { href: data.download_url, textContent: "Download" }));
-    saveHistory([{ name, label: request.label, url: data.download_url, at: Date.now() }, ...loadHistory()]);
-  } catch (e) {
-    setStatus(e instanceof TypeError ? "Cannot reach the server. Check your connection." : e.message, "error");
-  } finally {
-    busy = false;
-    render();
-  }
+    if (!res.ok) throw failure(data, res.status);
+    return { url: data.status_url, name, label: request.label };
+  });
 }
 
 function loadHistory() {
@@ -345,6 +408,7 @@ $("clearHistory").onclick = () => saveHistory([]);
 
 render();
 renderHistory();
+resumeJob();
 loadFormats();
 </script>
 </body>
