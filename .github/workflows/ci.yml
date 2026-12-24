@@ -55,7 +55,9 @@ jobs:
             url=$(curl -sS -m 280 -F "file=@$1" -F "target_format=$2" localhost:10000/api/convert | tee /tmp/reply | jq -r '.download_url // empty')
             [ -n "$url" ] || { echo "::error::$1 to $2: $(cat /tmp/reply)"; exit 1; }
             curl -fsS -o "/tmp/out.$2" "localhost:10000$url" && test -s "/tmp/out.$2"
-            report="$report$(basename "$1") to $2: $(( $(date +%s) - start ))s; "
+            took=$(( $(date +%s) - start ))
+            report="$report$(basename "$1") to $2: ${took}s; "
+            [ $took -le 60 ] || { echo "::error::$1 to $2 took ${took}s"; exit 1; }
           }
           for target in docx txt png pptx xlsx; do convert tests/fixtures/sample.pdf $target; done
           for name in docx pptx xlsx; do cp /tmp/out.$name /tmp/office.$name; convert /tmp/office.$name pdf; head -c5 /tmp/out.pdf | grep -q '%PDF-'; done

@@ -241,7 +241,7 @@ def _background(page, blocks):
                 page.add_redact_annot(fitz.Rect(span["bbox"]), fill=False, cross_out=False)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
     pix = page.get_pixmap(dpi=BACKGROUND_DPI)
-    if pix.is_unicolor and set(pix.pixel(0, 0)) == {255}:
+    if pix.samples.count(255) == len(pix.samples):  # all white; pix.is_unicolor is far too slow for this
         return None
     data = pix.tobytes("png")
     if len(data) > MAX_PNG_BYTES:
