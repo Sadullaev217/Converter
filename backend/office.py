@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import zipfile
 from pathlib import Path
 
 import docx
@@ -32,6 +33,10 @@ _SOFFICE_FALLBACKS = [
 ]
 TIMEOUT_SECONDS = int(os.environ.get("OFFICE_TIMEOUT_SECONDS", 240))
 QUEUE_SECONDS = 60
+MAX_UNPACKED_BYTES = 300 * 1024 * 1024
+
+# A file inside each format that shows it is what its extension says.
+_MAIN_PART = {"docx": "word/", "pptx": "ppt/", "xlsx": "xl/", "odt": "content.xml", "odp": "content.xml", "ods": "content.xml"}
 
 # One conversion at a time: each takes about 200 MB, and a free host has 512.
 _one_at_a_time = threading.Lock()
@@ -62,8 +67,22 @@ def available() -> bool:
     return SOFFICE is not None
 
 
+def _check_document(path: Path) -> None:
+    """LibreOffice opens anything, if need be as plain text, so wrong files have to be caught here."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            parts = z.infolist()
+    except zipfile.BadZipFile:
+        raise ValueError("This document is damaged, password-protected, or not really of this type") from None
+    if not any(p.filename.startswith(_MAIN_PART[path.suffix[1:]]) for p in parts):
+        raise ValueError("This file is not really of this type")
+    if sum(p.file_size for p in parts) > MAX_UNPACKED_BYTES:
+        raise ValueError("This document is too large to convert here")
+
+
 def to_pdf(src_path: Path, out_path: Path) -> None:
     """Converts an office document to PDF, keeping layout, fonts, images and tables."""
+    _check_document(src_path)
     if not _one_at_a_time.acquire(timeout=QUEUE_SECONDS):
         raise Busy
     try:

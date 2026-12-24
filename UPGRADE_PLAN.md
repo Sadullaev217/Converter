@@ -1,15 +1,9 @@
 # Upgrade plan
 
 Goal: close the feature gap with Smallpdf / iLovePDF / CloudConvert while keeping
-the app runnable on a free host. Work in three phases; Phase 1 needs no paid RAM.
+the app runnable on a free host.
 
-Current state: Flask backend + static JS frontend. Routes via a `(src_ext,
-target_ext)` table. Engines: Pillow (images), PyMuPDF (pdf→txt/png), LibreOffice
-(docx↔pdf, pdf→docx when enabled) with Node-rebuild / reflow fallbacks, reportlab
-(txt→pdf). Optional Gemini fallback (off). Deployed lightweight on Render free.
-
-Remaining gaps vs competitors: few office and image formats, no background jobs,
-no accounts.
+Remaining gaps vs competitors: no audio or video, no background jobs, no accounts.
 
 ---
 
@@ -27,14 +21,19 @@ not rebuilt.
 
 ---
 
-## Phase 2 — format breadth (office formats need the LibreOffice opt-in tier)
+## Phase 2: done, except audio and video
 
-- `pptx↔pdf`, `xlsx↔pdf`, `odt/ods/odp↔pdf` — reuse `soffice_convert`; just add
-  routes. Needs `libreoffice-impress`/`-calc` in the hi-fi image.
-- More image formats: `heic/heif` (`pillow-heif`), `svg→png` (via `cairosvg` or
-  resvg), `ico`. Add to `IMAGE_FORMATS` where Pillow-native.
-- Audio/video: optional `ffmpeg` engine (mp4/webm/gif/mp3/wav) following the
-  same routing pattern. Heavy; gate behind a build arg like LibreOffice.
+- Word, PowerPoint, Excel and OpenDocument to PDF with LibreOffice. It was
+  planned for a paid host only, but tests with 512 MB of memory and a tenth of a
+  CPU showed a peak of about 230 MB and 10 seconds per document.
+- PDF to PowerPoint and Excel. PDF to OpenDocument was left out: Word files open
+  in the same programs.
+- HEIC, SVG and ICO images.
+
+Audio and video are not started. Video conversion needs far more CPU than a free
+instance has, so it only makes sense on a paid host.
+
+---
 
 ## Phase 3 — product / platform
 

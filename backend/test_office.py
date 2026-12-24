@@ -117,8 +117,25 @@ class PowerPointTest(TempDirTest):
         self.assertGreater(slides[1].shapes[0].left.pt, 200)
 
 
+class WrongFilesTest(TempDirTest):
+    def test_files_that_are_not_what_they_claim_are_refused(self):
+        (self.tmp / "junk.docx").write_text("junk")
+        docx.Document().save(self.tmp / "word.docx")
+        (self.tmp / "word.docx").rename(self.tmp / "word.xlsx")
+        for name in ("junk.docx", "word.xlsx"):
+            with self.assertRaisesRegex(ValueError, "not really of this type"):
+                office.to_pdf(self.tmp / name, self.tmp / "out.pdf")
+
+    def test_document_that_unpacks_to_a_huge_size_is_refused(self):
+        with zipfile.ZipFile(self.tmp / "bomb.docx", "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("word/document.xml", b"0" * 2_000_000)
+        with mock.patch.object(office, "MAX_UNPACKED_BYTES", 1_000_000), self.assertRaisesRegex(ValueError, "too large"):
+            office.to_pdf(self.tmp / "bomb.docx", self.tmp / "out.pdf")
+
+
 class QueueTest(TempDirTest):
     def test_waiting_too_long_is_reported_as_busy(self):
+        docx.Document().save(self.tmp / "a.docx")
         with mock.patch.object(office, "QUEUE_SECONDS", 0.05), office._one_at_a_time:
             with self.assertRaises(office.Busy):
                 office.to_pdf(self.tmp / "a.docx", self.tmp / "a.pdf")

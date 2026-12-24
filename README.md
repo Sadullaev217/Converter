@@ -172,10 +172,11 @@ cd backend
 python -m unittest
 ```
 
-The OCR tests are skipped when Tesseract's language data is missing. CI
-(`.github/workflows/ci.yml`) installs it and runs both suites on every push. It
-also builds the Docker image, starts it with 512 MB of memory and converts a PDF
-through it.
+The OCR tests are skipped when Tesseract's language data is missing, and the
+office tests when LibreOffice is. CI (`.github/workflows/ci.yml`) installs both
+and runs everything on every push. It also builds the Docker image, starts it
+with the limits of a free instance (512 MB of memory and a tenth of a CPU), and
+converts one file of each kind through it.
 
 To regenerate the fixture PDF (needs `reportlab` + `pillow`):
 
@@ -185,33 +186,28 @@ python tests/fixtures/make_sample_pdf.py
 
 ## The rest of the converter (web app)
 
-`backend/app.py` (Flask) + `frontend/index.html` (static, no build step) is
-a small "convert any format to any other format" shell around the routing
-table below. Images go through Pillow, PDF text/image extraction through
-PyMuPDF, and both office/PDF directions go through **LibreOffice headless**
-(`soffice --convert-to`), which preserves layout, fonts, images and tables:
+`backend/app.py` (Flask) serves the page in `frontend/index.html` and picks an
+engine for each pair of formats:
 
-- **`docx → pdf`** — LibreOffice renders the document; falls back to a plain
-  text reflow only if LibreOffice isn't installed.
-- **`pdf → docx`** — LibreOffice's PDF import (`writer_pdf_import`) reproduces
-  the original's **visual layout** (positions, spacing, columns). If
-  LibreOffice or its PDF import is unavailable, it falls back to the editable
-  structural-rebuild tool above — so the route always returns a `.docx`.
+| From | To | How |
+|---|---|---|
+| pdf | docx | the rebuild described above; scans go through OCR |
+| pdf | pptx | one slide per page: editable text in its place, on a picture of the rest |
+| pdf | xlsx | every table on its own sheet, with numbers as numbers |
+| pdf | txt | text extraction; scanned pages go through OCR |
+| pdf | png | one image per page, zipped |
+| docx, odt, pptx, odp, xlsx, ods | pdf | LibreOffice, which keeps layout, fonts, images and tables |
+| docx | txt | text extraction |
+| txt | pdf | plain text |
+| png, jpg, webp, bmp, gif, tiff, ico, heic, heif, svg | png, jpg, webp, bmp, gif, tiff, ico | Pillow; SVG is drawn with resvg |
+| the same photo formats | txt | OCR |
 
-That's two deliberately different takes on PDF → Word: the web app favors
-**layout fidelity** (LibreOffice), while the standalone CLI tool
-(`scripts/pdf-to-docx.js`) favors **clean, editable structure** (the rebuild).
+Without LibreOffice, only `docx → pdf` remains of the office formats, and it
+contains just the text.
 
-| From | To |
-|---|---|
-| png, jpg, jpeg, webp, bmp, gif, tiff | any of the others |
-| the same image formats | txt (OCR) |
-| pdf | txt (scanned pages go through OCR) |
-| pdf | png (one image per page, zipped) |
-| **pdf** | **docx (layout-accurate via LibreOffice; falls back to the editable rebuild above; scans go through OCR)** |
-| docx | txt |
-| docx | pdf (high-fidelity via LibreOffice — layout, fonts, images, tables preserved) |
-| txt | pdf |
+Uploaded documents are not trusted. LibreOffice runs without macros and does not
+load files or web addresses that a document links to. Links to files are also
+removed from SVGs.
 
 Select several files and they come back as one `.zip`. If some of them fail, the
 rest are still converted and `_errors.txt` in the zip lists the reasons.
@@ -247,6 +243,7 @@ variable:
 | `MAX_BATCH_FILES` | `20` | Most files accepted in one batch. |
 | `RATE_LIMITS` | `60 per hour;10 per minute` | Conversions allowed per visitor. Empty turns limits off. |
 | `TESSDATA_PREFIX` | found automatically | Folder with Tesseract language data. Without it, OCR is off. |
+| `OFFICE_TIMEOUT_SECONDS` | `240` | Longest time LibreOffice may take for one document. |
 | `OCR_LANGUAGE` | `eng` | Tesseract language, or several as `eng+fra`. |
 | `OCR_MAX_PAGES` | `30` | Most scanned pages accepted per PDF. |
 
@@ -274,12 +271,11 @@ curl -F file=@report.pdf -F target_format=docx http://127.0.0.1:5050/api/convert
 curl -OJ http://127.0.0.1:5050/api/download/<name from download_url>
 ```
 
-**Important:** since the `pdf → docx` route shells out to
+**Important:** since `pdf → docx` runs
 `scripts/pdf-to-docx.js` with `--no-verify`, start `python3 app.py` from a
 terminal where `node`, `pdfimages`, `pdftotext`, and `pdftohtml` are all
-resolvable on PATH, or that one route will fail while everything else still
-works. (LibreOffice isn't needed for the web route — only for the CLI's
-verification step.)
+resolvable on PATH, or `pdf → docx` and `pdf → xlsx` will fail while everything
+else still works.
 
 ### How it's architected
 
@@ -290,57 +286,34 @@ frontend/index.html  →  POST /api/convert  →  routes by (source_ext, target_
                                              →  GET /api/download/<file> returns it
 ```
 
-Conversions are routed by category, not handled by one universal function:
-images through Pillow, PDFs through PyMuPDF, DOCX through python-docx +
-reportlab, and `pdf → docx` by shelling out to the Node tool. Each format
-family is its own pipeline that can be swapped, scaled, or outsourced
-independently.
+Each family of formats has its own module, listed under [Files](#files).
 
 ### Deploying it online
 
-The whole app runs as **one Docker container** — Flask serves both the API
-and the static frontend (same origin), and shells out to the Node tool. The
-default image bundles Python + Node + Poppler and is light enough for a free
-512 MB instance.
+The whole app runs as one Docker container: Flask serves the API and the page,
+and runs Node and LibreOffice when a conversion needs them. It fits a free
+instance. In CI, with 512 MB of memory and a tenth of a CPU, an office document
+takes about 10 seconds. Only one LibreOffice runs at a time and other requests
+wait for it, because two would not fit in memory. For the same reason, leave
+`WEB_CONCURRENCY` unset on a small instance.
 
-**Two fidelity tiers (the memory tradeoff):**
+On Render:
 
-- **Lightweight (default)** — no LibreOffice. Runs reliably on a free tier.
-  `pdf → docx` uses the editable Node rebuild; `docx → pdf` uses a text
-  reflow. Images, PDF text/page extraction, and `txt → pdf` are unaffected.
-- **High-fidelity (opt-in)** — build with `--build-arg INSTALL_LIBREOFFICE=true`
-  to add LibreOffice, which makes `docx → pdf` pixel-faithful and `pdf → docx`
-  layout-accurate. LibreOffice needs **~300–500 MB RAM to run**, so this
-  needs an instance with **≥ 1 GB** (free/Starter are 512 MB and will OOM),
-  and `WEB_CONCURRENCY=1`.
+1. On [dashboard.render.com](https://dashboard.render.com), choose **New + → Blueprint**
+   and pick this repo. It reads [`render.yaml`](render.yaml) and creates a free
+   Docker web service. (Or choose **New + → Web Service → Docker**.)
+2. Wait for the build, then open the `…onrender.com` URL.
 
-The app auto-detects whether LibreOffice is present and picks the engine (or
-falls back) accordingly — the same code runs in both tiers.
-
-**Render (free, lightweight):**
-
-1. Push this repo to GitHub (already done if you're reading this there).
-2. On [dashboard.render.com](https://dashboard.render.com): **New + → Blueprint**,
-   pick this repo. It reads [`render.yaml`](render.yaml) and provisions a free
-   Docker web service. (Or **New + → Web Service → Docker** and point it at the repo.)
-3. Wait for the build, then open the `…onrender.com` URL.
-
-**For the high-fidelity tier:** use a ≥ 1 GB instance (Render Standard, a
-Fly.io/Railway machine, or a small VPS), set the Docker build argument
-`INSTALL_LIBREOFFICE=true`, and `WEB_CONCURRENCY=1`.
-
-**Run the container anywhere else:**
+Anywhere else:
 
 ```bash
-# lightweight
 docker build -t converter .
 docker run -p 5050:5050 converter
-
-# high-fidelity (needs >= 1GB RAM)
-docker build --build-arg INSTALL_LIBREOFFICE=true -t converter-hifi .
-docker run -p 5050:5050 -e WEB_CONCURRENCY=1 converter-hifi
 # open http://localhost:5050
 ```
+
+Add `--build-arg INSTALL_LIBREOFFICE=false` for a much smaller image without
+office formats to PDF.
 
 Public-deployment behavior (all overridable by env var, see `render.yaml`):
 
@@ -360,8 +333,6 @@ Notes / further hardening:
   horizontal scaling, swap to S3-style object storage with expiry.
 - Conversion is **synchronous** inside the request. For large files or heavy
   load, move it to a queue (Celery + Redis, or BullMQ).
-- **Full-fidelity Office conversion** (pptx, xlsx, pixel-perfect docx↔pdf)
-  would add LibreOffice (`soffice --headless --convert-to pdf`) to the image.
 - **Video/audio** could follow the same routing pattern with an `ffmpeg` engine.
 
 ## Files
@@ -373,6 +344,8 @@ Notes / further hardening:
 - `tests/` — `node:test` unit + golden e2e tests, with `fixtures/`
 - `backend/app.py` — Flask API and conversion engines
 - `backend/pdf_tools.py` — merge, split, rotate, compress
+- `backend/office.py` — office documents to PDF, PDF to PowerPoint and Excel
+- `backend/images.py` — image formats
 - `backend/ocr.py` — OCR for scanned PDFs and images
 - `backend/test_*.py` — backend tests
 - `frontend/index.html` — the web page
