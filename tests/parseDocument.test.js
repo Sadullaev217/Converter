@@ -68,6 +68,69 @@ test("table: multi-line cells are folded into their row", () => {
   assert.match(rows[2][1], /Each interaction.*beacon is lit\./);
 });
 
+/** Builds one page of layout text plus matching geometry from [y, left, right] lines. */
+function tablePage(lines) {
+  const height = 10;
+  const text = lines.map(([, left, right]) => ` ${left.padEnd(44)}${right}`.trimEnd()).join("\n");
+  const geomLines = lines.flatMap(([y, left, right]) =>
+    [[71, left], [251, right]].filter(([, t]) => t).map(([xMin, t]) => ({ text: t, xMin, yMin: y, yMax: y + height })),
+  );
+  return { text, layout: { fontLines: [], images: [], geomLines, height: 792 } };
+}
+
+const parsePages = (...pages) =>
+  parseDocument(pages.map((p) => p.text), [], { usable: true, pages: pages.map((p) => p.layout) }).nodes;
+
+test("table: long left cells stay in one row when line spacing shows where rows start", () => {
+  const nodes = parsePages(
+    tablePage([
+      [100, "Challenge", "Solution"],
+      [120, "The gameplay was built in a test map", "We copied the actors and"],
+      [132, "(L_TestGameplay), but the game starts in", "placed them along a route."],
+      [144, "the landscape map.", ""],
+      [164, "World Partition shows nothing in the", "We loaded only the regions"],
+      [176, "editor until a region is loaded.", "we were editing."],
+      [196, "Packaging failed because of a", "We disabled the plugin."],
+      [208, "Disabled plugin.", ""],
+    ]),
+  );
+  assert.deepEqual(nodes.map((n) => n.type), ["table"]);
+  assert.deepEqual(nodes[0].rows, [
+    ["Challenge", "Solution"],
+    ["The gameplay was built in a test map (L_TestGameplay), but the game starts in the landscape map.", "We copied the actors and placed them along a route."],
+    ["World Partition shows nothing in the editor until a region is loaded.", "We loaded only the regions we were editing."],
+    ["Packaging failed because of a Disabled plugin.", "We disabled the plugin."],
+  ]);
+});
+
+test("table: short lowercase names are rows, not wrapped text", () => {
+  const lines = ["Name       Memory     Region", "small      2 GB       eu-west", "medium     8 GB       us-east"].map((raw) => ({ raw }));
+  assert.equal(detectTable(lines)?.length, 3);
+});
+
+test("table: extra space under the header does not merge the single-line rows below it", () => {
+  const [table] = parsePages(tablePage([[100, "Name", "Region"], [122, "Small", "eu"], [134, "Medium", "us"], [146, "Large", "ap"]]));
+  assert.equal(table.rows.length, 4);
+});
+
+test("table: a page break with a repeated header does not split the table", () => {
+  const before = tablePage([[580, "Feature", "Where"], [600, "Variables", "On the keeper"], [620, "Constants", "On the panel"]]);
+  const after = tablePage([[70, "Feature", "Where"], [90, "Functions", "On the door"], [110, "Events", "On the panel"]]);
+  before.text = `An opening paragraph.\n\nA second one.\n\n${before.text}`;
+  after.text = `${after.text}\n\nText after the table.\n\nThe last line.`;
+  const nodes = parsePages(before, after);
+  assert.deepEqual(nodes.map((n) => n.type), ["paragraph", "paragraph", "table", "paragraph", "paragraph"]);
+  assert.deepEqual(nodes[2].rows.map((r) => r[0]), ["Feature", "Variables", "Constants", "Functions", "Events"]);
+});
+
+test("table: tables with different headers on consecutive pages stay separate", () => {
+  const nodes = parsePages(
+    tablePage([[600, "Feature", "Where"], [620, "Variables", "On the keeper"]]),
+    tablePage([[70, "Member", "Role"], [90, "Alex", "Design"]]),
+  );
+  assert.equal(nodes.length, 2);
+});
+
 // ---------------------------------------------------------------------------
 // text-only heading heuristics
 // ---------------------------------------------------------------------------

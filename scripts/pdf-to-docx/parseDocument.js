@@ -28,6 +28,10 @@ const HEADING_SIZE_RATIO = 1.15; // line is a heading when this much bigger than
 const PAGE_FILL_THRESHOLD = 0.8; // a page ending above this fraction of its height was cut short on purpose
 const MAX_HEADING_LINES = 3; // a "heading-styled" run longer than this is really a paragraph
 
+const SAME_LINE_PT = 2; // text whose tops differ by less than this sits on one line
+const ROW_GAP_RATIO = 1.25; // a table row starts when the gap is this much larger than the line spacing
+const MAX_LINE_SPACING = 1.45; // wrapped lines are at most this many text heights apart
+
 const norm = (s) => s.replace(/\s+/g, " ").trim();
 const indentOf = (raw) => raw.match(/^ */)[0].length;
 const roundSize = (size) => Math.round(size * 2) / 2;
@@ -56,17 +60,32 @@ const take = (map, key) => {
   return queue && queue.length ? queue.shift() : null;
 };
 
+/** Joins geometry lines that share a baseline, so a table row reads as one line like it does in the layout text. */
+function joinVisualLines(geomLines) {
+  const rows = [];
+  for (const line of [...geomLines].sort((a, b) => a.yMin - b.yMin)) {
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(row[0].yMin - line.yMin) < SAME_LINE_PT) row.push(line);
+    else rows.push([line]);
+  }
+  return rows.map((row) => ({
+    text: row.sort((a, b) => a.xMin - b.xMin).map((l) => l.text).join(" "),
+    yMin: Math.min(...row.map((l) => l.yMin)),
+    yMax: Math.max(...row.map((l) => l.yMax)),
+  }));
+}
+
 /**
  * Pairs each non-blank layout line with the font line and the geometry line
  * carrying the same text. Duplicates are consumed in order so repeated
- * lines stay aligned. Tables rows and other multi-column lines have no
- * single matching entry and simply get no annotation.
+ * lines stay aligned. Table rows get geometry but no font, because their
+ * cells are separate font lines.
  */
 function annotatePages(pageTexts, layoutInfo) {
   return pageTexts.map((text, idx) => {
     const info = layoutInfo ? layoutInfo.pages[idx] : null;
     const fontQueue = queueMap(info ? info.fontLines : []);
-    const geomQueue = queueMap(info ? info.geomLines : []);
+    const geomQueue = queueMap(info ? joinVisualLines(info.geomLines) : []);
     const lines = text.split("\n").map((rawLine) => {
       const raw = rawLine.replace(/\s+$/, "");
       const clean = norm(raw);
@@ -343,24 +362,48 @@ function buildCalloutNode(match, lines) {
   return { type: "callout", kind, label, text };
 }
 
-// Detects a table from the monospace-aligned `-layout` text by finding the
-// columns' start positions, then assigning each line's text to columns by
-// character position. Crucially this handles multi-line cells: a line whose
-// left column is empty (the right cell wrapped) is folded into the row above,
-// and a short lowercase spillover in the left column (a wrapped left cell) is
-// too. Returns an array of row arrays, or null when it isn't tabular.
+/**
+ * Index of every line that starts a table row, read from the vertical gaps:
+ * wrapped lines inside a cell sit closer together than rows do. Returns null
+ * when the gaps can't tell, for example when every row is a single line.
+ */
+function rowStartsFromGaps(lines, hasEmptyCells) {
+  if (lines.length < 3 || !lines.every((l) => l.geom)) return null;
+  const gaps = lines.slice(1).map((l, i) => l.geom.yMin - lines[i].geom.yMin);
+  const spacing = Math.min(...gaps);
+  const textHeight = Math.min(...lines.map((l) => l.geom.yMax - l.geom.yMin));
+  if (spacing <= 0 || spacing > textHeight * MAX_LINE_SPACING) return null;
+
+  const starts = new Set([0]);
+  gaps.forEach((gap, i) => {
+    if (gap > spacing * ROW_GAP_RATIO) starts.add(i + 1);
+  });
+  // A single large gap with every cell filled is a header with extra space
+  // under it, not evidence that the lines below are wrapped.
+  return starts.size > 2 || (starts.size === 2 && hasEmptyCells) ? starts : null;
+}
+
+/**
+ * Detects a table from the monospace-aligned `-layout` text by finding the
+ * columns' start positions, then assigning each line's text to columns by
+ * character position. Rows come from line spacing when geometry is available.
+ * Otherwise an empty left cell means the line above wrapped, and so does a
+ * short lowercase left cell if the table has wrapped lines at all.
+ * Returns an array of row arrays, or null when it isn't tabular.
+ */
 function detectTable(lines) {
-  const raws = lines.map((l) => l.raw.replace(/\s+$/, "")).filter((r) => r.trim());
+  const content = lines.filter((l) => l.raw.trim());
+  const raws = content.map((l) => l.raw.replace(/\s+$/, ""));
   if (raws.length < 2) return null;
 
-  const leftMargin = Math.min(...raws.map((r) => r.length - r.trimStart().length));
+  const leftMargin = Math.min(...raws.map(indentOf));
 
   // Column boundaries = start positions that recur across lines: the left
   // margin, plus any field that begins after a run of 2+ spaces.
   const freq = new Map();
   for (const r of raws) {
     const starts = new Set();
-    if (r.length - r.trimStart().length <= leftMargin + 1) starts.add(leftMargin);
+    if (indentOf(r) <= leftMargin + 1) starts.add(leftMargin);
     const re = /\s{2,}\S/g;
     let m;
     while ((m = re.exec(r))) starts.add(m.index + m[0].length - 1);
@@ -370,29 +413,31 @@ function detectTable(lines) {
   bounds = bounds.filter((c, i) => i === 0 || c - bounds[i - 1] > 3); // merge near-duplicates
   if (bounds.length < 2) return null;
 
-  const cut = (r) => bounds.map((b, i) => (r.slice(b, i + 1 < bounds.length ? bounds[i + 1] : r.length) || "").trim());
+  const cellsPerLine = raws.map((r) => bounds.map((b, i) => r.slice(b, bounds[i + 1]).trim()));
+  const hasEmptyCells = cellsPerLine.some((cells) => cells.includes(""));
+  const rowStarts = rowStartsFromGaps(content, hasEmptyCells);
+  const startsRow = (cells, i) => {
+    if (i === 0) return true;
+    if (rowStarts) return rowStarts.has(i);
+    const left = cells[0];
+    const looksWrapped = hasEmptyCells && /^[a-z]/.test(left) && left.length <= 18 && left.split(/\s+/).length <= 2;
+    return left !== "" && !looksWrapped;
+  };
 
   const rows = [];
-  for (const r of raws) {
-    const cells = cut(r);
-    const left = cells[0];
-    // Continuation of the row above when the left cell is empty, or a short
-    // lowercase fragment (a wrapped left cell like "something").
-    const isContinuation =
-      rows.length > 0 && (left === "" || (/^[a-z]/.test(left) && left.length <= 18 && left.split(/\s+/).length <= 2));
-    if (isContinuation) {
-      const last = rows[rows.length - 1];
-      cells.forEach((c, i) => {
-        if (c) last[i] = last[i] ? `${last[i]} ${c}` : c;
-      });
-    } else {
+  cellsPerLine.forEach((cells, i) => {
+    if (startsRow(cells, i)) {
       rows.push(cells);
+      return;
     }
-  }
+    const last = rows[rows.length - 1];
+    cells.forEach((c, col) => {
+      if (c) last[col] = last[col] ? `${last[col]} ${c}` : c;
+    });
+  });
 
   const solidRows = rows.filter((r) => r.filter(Boolean).length >= 2).length;
-  if (rows.length < 2 || solidRows < 2) return null;
-  return rows;
+  return rows.length >= 2 && solidRows >= 2 ? rows : null;
 }
 
 /** Text-only heading guess, used when no font data is available. */
@@ -487,6 +532,16 @@ function placeImages(pageNodes, imageItems) {
   return out;
 }
 
+/** Appends a table that continues from the previous page, recognised by its repeated header row. */
+function joinContinuedTable(nodes, pageNodes) {
+  const last = nodes[nodes.length - 1];
+  const first = pageNodes[0];
+  if (last?.type !== "table" || first?.type !== "table") return pageNodes;
+  if (last.rows[0].join("\n") !== first.rows[0].join("\n")) return pageNodes;
+  last.rows.push(...first.rows.slice(1));
+  return pageNodes.slice(1);
+}
+
 /** Merges adjacent code nodes (a snippet split by a stray blank line) and removes common indentation. */
 function finalizeCode(nodes) {
   const out = [];
@@ -529,7 +584,7 @@ function parseDocument(pageTexts, images, layoutInfo) {
         return { node: { type: "image", file: img.file }, top: box ? box.top : null };
       });
     pageNodes = placeImages(pageNodes, imageItems);
-    nodes.push(...pageNodes);
+    nodes.push(...joinContinuedTable(nodes, pageNodes));
   });
 
   images

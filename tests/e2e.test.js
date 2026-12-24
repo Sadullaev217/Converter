@@ -67,7 +67,9 @@ test("CLI produces a valid docx with the expected structure", { skip: !popplerAv
     assert.match(xml, /w:numId/, "has numbered-list references");
     assert.match(xml, /docker compose up/, "code block content present");
     assert.match(xml, /SCREENSHOT REQUIRED/, "callout content present");
-    assert.match(xml, /<w:tbl>/, "has a table");
+    // Callouts are one-cell tables too, so look for the data table by its rows.
+    const tables = [...xml.matchAll(/<w:tbl>.*?<\/w:tbl>/gs)].map((m) => (m[0].match(/<w:tr[ >]/g) || []).length);
+    assert.ok(tables.includes(4), `expected the 4-row environments table, got tables with ${tables} rows`);
     assert.match(xml, /w:shd[^>]*w:fill="/, "has shading (table/callout/code)");
 
     // numbering independence: more than one distinct numId in document.xml
