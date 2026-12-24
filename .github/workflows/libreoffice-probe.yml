@@ -1,0 +1,54 @@
+name: LibreOffice on a free instance
+
+on:
+  push:
+    branches: [phase-2]
+    paths: [.github/workflows/libreoffice-probe.yml]
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cpus: ["1", "0.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with Writer, Calc and Impress
+        run: |
+          sed -i 's/libreoffice-writer libreoffice-draw libreoffice-core/libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui/' Dockerfile
+          docker build -q --build-arg INSTALL_LIBREOFFICE=true -t converter .
+          docker images converter
+      - name: Make office files
+        run: |
+          pip install -q python-pptx openpyxl python-docx
+          python - <<'PY'
+          import docx, openpyxl
+          from pptx import Presentation
+          d = docx.Document()
+          for i in range(40):
+              d.add_heading(f"Heading {i}", 1); d.add_paragraph("Some body text. " * 60)
+          d.add_table(20, 5); d.save("a.docx")
+          p = Presentation()
+          for i in range(20):
+              s = p.slides.add_slide(p.slide_layouts[1]); s.shapes.title.text = f"Slide {i}"; s.placeholders[1].text = "Point one\nPoint two"
+          p.save("a.pptx")
+          w = openpyxl.Workbook(); ws = w.active
+          for r in range(500): ws.append([r, "name", r * 1.5, "text"])
+          w.save("a.xlsx")
+          PY
+      - name: Convert inside 512 MB
+        run: |
+          docker run -d --name app --memory 512m --memory-swap 512m --cpus ${{ matrix.cpus }} -e WEB_CONCURRENCY=1 -e PORT=10000 -p 10000:10000 converter
+          s=$(date +%s); until curl -fsS localhost:10000/api/formats >/dev/null 2>&1; do sleep 1; [ $(( $(date +%s) - s )) -gt 280 ] && break; done; echo "started after $(( $(date +%s) - s )) s"
+          docker exec app sh -c 'cat /sys/fs/cgroup/memory.current' | awk '{print "idle MB", $1/1048576}'
+          cp examples/sample.docx b.docx
+          for f in a.docx b.docx a.pptx a.xlsx a.pptx; do
+            docker cp -q $f app:/tmp/$f
+            s=$(date +%s)
+            docker exec app sh -c "mkdir -p /tmp/o && timeout 280 soffice -env:UserInstallation=file:///tmp/p\$\$ --headless --convert-to pdf --outdir /tmp/o /tmp/$f >/tmp/log 2>&1; echo exit \$?; tail -2 /tmp/log" || true
+            echo "$f took $(( $(date +%s) - s )) s"
+          done
+          docker exec app ls -la /tmp/o || true
+          docker exec app sh -c 'cat /sys/fs/cgroup/memory.peak; cat /sys/fs/cgroup/memory.events' || true
+          docker inspect app --format 'running={{.State.Running}} oom={{.State.OOMKilled}}'
