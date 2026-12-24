@@ -8,14 +8,18 @@
   :root {
     --bg: #0f1115;
     --panel: #171a21;
-    --accent: #6c8cff;
+    --field: #11141a;
+    --line: #3a4157;
+    --accent: #8aa2ff;
     --accent-soft: #2a3050;
+    --on-accent: #0f1115;
     --text: #e9ebf0;
-    --muted: #8d93a6;
-    --error: #ff6b6b;
+    --muted: #a3a9ba;
+    --error: #ff8080;
     --success: #4ade80;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -25,206 +29,323 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
+    padding: 24px 16px;
   }
-  .card {
-    background: var(--panel);
-    border-radius: 16px;
-    padding: 40px;
-    max-width: 520px;
-    width: 100%;
-    box-shadow: 0 20px 60px rgba(0,0,0,0.4);
-  }
+  main { background: var(--panel); border-radius: 16px; padding: 32px; max-width: 560px; width: 100%; }
   h1 { font-size: 22px; margin: 0 0 6px; }
-  p.sub { color: var(--muted); margin: 0 0 28px; font-size: 14px; }
+  h2 { font-size: 15px; margin: 0; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  button, select, input[type=text] { font: inherit; font-size: 14px; border-radius: 8px; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 20px; }
+  .tabs button {
+    flex: 1; padding: 10px; background: none; color: var(--muted);
+    border: 1px solid var(--line); font-weight: 600;
+  }
+  .tabs button[aria-pressed=true] { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
+
   .dropzone {
-    border: 2px dashed #333a4d;
-    border-radius: 12px;
-    padding: 32px 20px;
-    text-align: center;
-    cursor: pointer;
-    transition: border-color .15s, background .15s;
+    display: block; width: 100%; padding: 28px 20px; text-align: center;
+    background: none; color: var(--text);
+    border: 2px dashed var(--line); border-radius: 12px;
   }
-  .dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); }
-  .dropzone p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
-  .filename { color: var(--accent); font-weight: 600; word-break: break-all; }
-  input[type=file] { display: none; }
-  .row { display: flex; gap: 12px; margin-top: 20px; align-items: center; }
-  select {
-    flex: 1;
-    background: #11141a;
-    border: 1px solid #2a2f3d;
-    color: var(--text);
-    padding: 10px 12px;
-    border-radius: 8px;
-    font-size: 14px;
+  .dropzone:hover, .dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); }
+  .dropzone span { display: block; margin-top: 6px; color: var(--muted); font-size: 13px; }
+
+  ul { list-style: none; margin: 12px 0 0; padding: 0; font-size: 13px; }
+  li { display: flex; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid #232836; }
+  li .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  li .meta { color: var(--muted); white-space: nowrap; }
+  .small { background: none; border: 0; color: var(--muted); padding: 4px 8px; }
+  .small:hover { color: var(--text); }
+
+  .field { margin-top: 16px; }
+  .field label { display: block; margin-bottom: 6px; font-size: 13px; color: var(--muted); }
+  select, input[type=text] {
+    width: 100%; padding: 10px 12px; background: var(--field); color: var(--text); border: 1px solid var(--line);
   }
-  button {
-    background: var(--accent);
-    color: white;
-    border: none;
-    padding: 12px 20px;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-    font-size: 14px;
-    width: 100%;
-    margin-top: 18px;
-    transition: opacity .15s;
+  .primary {
+    width: 100%; margin-top: 18px; padding: 12px 20px; border: 0;
+    background: var(--accent); color: var(--on-accent); font-weight: 700;
   }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .status { margin-top: 16px; font-size: 13px; min-height: 20px; }
+  button:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
+  .status { margin-top: 14px; font-size: 14px; min-height: 20px; overflow-wrap: anywhere; }
   .status.error { color: var(--error); }
   .status.success { color: var(--success); }
-  .download-link {
-    display: inline-block;
-    margin-top: 10px;
-    color: var(--accent);
-    text-decoration: none;
-    font-weight: 600;
-  }
-  .supported {
-    margin-top: 24px;
-    font-size: 12px;
-    color: var(--muted);
-    line-height: 1.6;
-  }
+  a { color: var(--accent); font-weight: 600; }
+  .history { margin-top: 24px; }
+  .history header { display: flex; justify-content: space-between; align-items: center; }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1>Universal File Converter</h1>
-    <p class="sub">Drop a file, pick a target format, convert. Prototype backend running locally.</p>
+<main>
+  <h1>Universal File Converter</h1>
+  <p class="sub" id="intro">Convert one file or a whole batch.</p>
 
-    <div class="dropzone" id="dropzone">
-      <div id="dzText">📄 Click or drag a file here</div>
-      <p id="dzFilename"></p>
-    </div>
-    <input type="file" id="fileInput">
-
-    <div class="row">
-      <select id="targetFormat" disabled>
-        <option value="">Select a file first…</option>
-      </select>
-    </div>
-
-    <button id="convertBtn" disabled>Convert</button>
-    <div class="status" id="status"></div>
-    <div class="supported" id="supportedList"></div>
+  <div class="tabs">
+    <button type="button" id="tabConvert" aria-pressed="true">Convert</button>
+    <button type="button" id="tabPdf" aria-pressed="false">PDF tools</button>
   </div>
 
+  <button type="button" class="dropzone" id="dropzone">
+    Choose files or drop them here
+    <span id="dropHint"></span>
+  </button>
+  <input type="file" id="fileInput" multiple hidden>
+  <ul id="fileList" aria-label="Selected files"></ul>
+
+  <div class="field" id="targetField">
+    <label for="targetFormat">Convert to</label>
+    <select id="targetFormat" disabled></select>
+  </div>
+
+  <div id="pdfFields" hidden>
+    <div class="field">
+      <label for="pdfTool">Tool</label>
+      <select id="pdfTool">
+        <option value="merge">Merge into one PDF</option>
+        <option value="split">Split into separate PDFs</option>
+        <option value="rotate">Rotate pages</option>
+        <option value="compress">Compress</option>
+      </select>
+    </div>
+    <div class="field" id="rangesField" hidden>
+      <label for="ranges">Pages, for example 1-3,5 (empty: one file per page)</label>
+      <input type="text" id="ranges" autocomplete="off">
+    </div>
+    <div class="field" id="angleField" hidden>
+      <label for="angle">Direction</label>
+      <select id="angle">
+        <option value="90">90° clockwise</option>
+        <option value="270">90° counter-clockwise</option>
+        <option value="180">180°</option>
+      </select>
+    </div>
+  </div>
+
+  <button type="button" class="primary" id="runBtn" disabled>Convert</button>
+  <div class="status" id="status" role="status"></div>
+
+  <section class="history" id="history" hidden>
+    <header>
+      <h2>Recent</h2>
+      <button type="button" class="small" id="clearHistory">Clear</button>
+    </header>
+    <ul id="historyList"></ul>
+  </section>
+</main>
+
 <script>
-const API_BASE = "";
+const $ = (id) => document.getElementById(id);
+const HISTORY_KEY = "converter.history";
+const HISTORY_TTL_MS = 60 * 60 * 1000; // the server deletes results after an hour
 
-const dropzone = document.getElementById('dropzone');
-const fileInput = document.getElementById('fileInput');
-const dzFilename = document.getElementById('dzFilename');
-const targetFormat = document.getElementById('targetFormat');
-const convertBtn = document.getElementById('convertBtn');
-const statusEl = document.getElementById('status');
-const supportedListEl = document.getElementById('supportedList');
-
-let selectedFile = null;
+let mode = "convert";
+let files = [];
 let routes = [];
 let aiEnabled = false;
+let maxFiles = 20;
+let busy = false;
+
+const extOf = (name) => name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+const isPdf = (file) => extOf(file.name) === "pdf";
+
+function formatSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function setStatus(text, kind = "", link = null) {
+  $("status").className = `status ${kind}`;
+  $("status").replaceChildren(text, ...(link ? [" ", link] : []));
+}
 
 async function loadFormats() {
   try {
-    const res = await fetch(`${API_BASE}/api/formats`);
-    const data = await res.json();
-    routes = data.routes;
+    const data = await (await fetch("/api/formats")).json();
+    routes = data.routes.map((r) => r.split("->"));
     aiEnabled = data.ai_fallback_enabled;
-    supportedListEl.textContent = "Built-in: " + routes.join(", ") +
-      (aiEnabled ? "  |  AI fallback: ON (any other format pair will be attempted via Claude)"
-                 : "  |  AI fallback: OFF (set ANTHROPIC_API_KEY on the server to enable)");
-  } catch (e) {
-    supportedListEl.textContent = "Could not reach backend at " + API_BASE + ". Is app.py running?";
+    maxFiles = data.max_batch_files;
+    render();
+  } catch {
+    setStatus("Cannot reach the server. Reload the page to try again.", "error");
   }
 }
-loadFormats();
 
-dropzone.addEventListener('click', () => fileInput.click());
-dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
-dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
-dropzone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  dropzone.classList.remove('dragover');
-  if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
-});
-fileInput.addEventListener('change', (e) => {
-  if (e.target.files.length) handleFile(e.target.files[0]);
-});
-
-function handleFile(file) {
-  selectedFile = file;
-  dzFilename.innerHTML = `<span class="filename">${file.name}</span>`;
-  const ext = file.name.split('.').pop().toLowerCase();
-  const builtinTargets = routes
-    .filter(r => r.startsWith(ext + "->"))
-    .map(r => r.split("->")[1]);
-
-  targetFormat.innerHTML = "";
-  builtinTargets.forEach(t => {
-    const opt = document.createElement('option');
-    opt.value = t;
-    opt.textContent = "Convert to ." + t + " (built-in)";
-    targetFormat.appendChild(opt);
-  });
-
-  if (aiEnabled) {
-    const opt = document.createElement('option');
-    opt.value = "__custom__";
-    opt.textContent = "Other format… (AI-generated)";
-    targetFormat.appendChild(opt);
-  }
-
-  if (targetFormat.options.length === 0) {
-    targetFormat.innerHTML = `<option value="">No supported conversions for .${ext}</option>`;
-    targetFormat.disabled = true;
-    convertBtn.disabled = true;
-  } else {
-    targetFormat.disabled = false;
-    convertBtn.disabled = false;
-  }
-  statusEl.textContent = "";
-  statusEl.className = "status";
+/** Targets every selected file can be converted to. */
+function commonTargets() {
+  const sets = [...new Set(files.map((f) => extOf(f.name)))]
+    .map((ext) => routes.filter(([from]) => from === ext).map(([, to]) => to));
+  return sets.length ? sets.reduce((a, b) => a.filter((t) => b.includes(t))) : [];
 }
 
-convertBtn.addEventListener('click', async () => {
-  if (!selectedFile || !targetFormat.value) return;
+function renderTargets() {
+  const select = $("targetFormat");
+  const previous = select.value;
+  const options = commonTargets().map((t) => new Option(`.${t}`, t));
+  if (aiEnabled && files.length === 1) options.push(new Option("Other format (AI-generated)", "__custom__"));
+  const none = files.length > 1 ? "These files share no target format" : "This file type is not supported";
+  select.replaceChildren(...(options.length ? options : [new Option(files.length ? none : "Choose a file first", "")]));
+  if (options.some((o) => o.value === previous)) select.value = previous;
+  select.disabled = !options.length || busy;
+}
 
-  let target = targetFormat.value;
+/** Why the current selection cannot run, or "" when it can. */
+function blocker() {
+  if (!files.length) return "";
+  if (files.length > maxFiles) return `Choose at most ${maxFiles} files.`;
+  if (mode === "convert") return "";
+  if (!files.every(isPdf)) return "PDF tools only accept .pdf files.";
+  if ($("pdfTool").value === "merge") return files.length < 2 ? "Choose at least 2 PDFs to merge." : "";
+  return files.length > 1 ? "This tool works on one PDF at a time." : "";
+}
+
+function render() {
+  const pdf = mode === "pdf";
+  const tool = $("pdfTool").value;
+  $("tabConvert").setAttribute("aria-pressed", String(!pdf));
+  $("tabPdf").setAttribute("aria-pressed", String(pdf));
+  $("intro").textContent = pdf ? "Merge, split, rotate or compress PDFs." : "Convert one file or a whole batch.";
+  $("dropHint").textContent = pdf ? "PDF files" : "Several files come back as one .zip";
+  $("fileInput").accept = pdf ? ".pdf" : "";
+  $("targetField").hidden = pdf;
+  $("pdfFields").hidden = !pdf;
+  $("rangesField").hidden = tool !== "split";
+  $("angleField").hidden = tool !== "rotate";
+  renderTargets();
+
+  $("fileList").replaceChildren(...files.map((file, i) => {
+    const remove = el("button", { type: "button", className: "small", textContent: "Remove", disabled: busy });
+    remove.setAttribute("aria-label", `Remove ${file.name}`);
+    remove.onclick = () => { files.splice(i, 1); setStatus(""); render(); };
+    return el("li", {},
+      el("span", { className: "name", textContent: file.name }),
+      el("span", { className: "meta", textContent: formatSize(file.size) }),
+      remove);
+  }));
+
+  const problem = blocker();
+  if (problem) setStatus(problem, "error");
+  const ready = files.length && !problem && (pdf || $("targetFormat").value);
+  $("runBtn").disabled = busy || !ready;
+  $("runBtn").textContent = busy ? "Working…" : pdf ? $("pdfTool").selectedOptions[0].text : "Convert";
+}
+
+function addFiles(list) {
+  if (busy) return;
+  files = files.concat([...list]);
+  setStatus("");
+  render();
+}
+
+function switchMode(next) {
+  if (busy || mode === next) return;
+  mode = next;
+  setStatus("");
+  render();
+}
+
+function buildRequest() {
+  const body = new FormData();
+  if (mode === "pdf") {
+    const tool = $("pdfTool").value;
+    files.forEach((f) => body.append(tool === "merge" ? "files" : "file", f));
+    if (tool === "split") body.append("ranges", $("ranges").value);
+    if (tool === "rotate") body.append("angle", $("angle").value);
+    return { url: `/api/pdf/${tool}`, body, label: $("pdfTool").selectedOptions[0].text };
+  }
+  let target = $("targetFormat").value;
   if (target === "__custom__") {
-    target = prompt("Enter the target file extension (e.g. pptx, csv, html):");
-    if (!target) return;
-    target = target.trim().toLowerCase().replace(/^\./, "");
+    target = (prompt("Target file extension, for example csv or html:") || "").trim().toLowerCase().replace(/^\./, "");
+    if (!target) return null;
   }
+  body.append("target_format", target);
+  const batch = files.length > 1;
+  files.forEach((f) => body.append(batch ? "files" : "file", f));
+  return { url: batch ? "/api/convert/batch" : "/api/convert", body, label: `to .${target}` };
+}
 
-  convertBtn.disabled = true;
-  statusEl.className = "status";
-  statusEl.textContent = target.length && aiEnabled && !routes.some(r => r.endsWith("->" + target))
-    ? "Asking Claude to write a conversion script… this can take 10-30s"
-    : "Converting…";
+function summary(data) {
+  if (data.failed) return `${data.converted} converted, ${data.failed} failed (see _errors.txt in the zip).`;
+  if (data.converted) return `${data.converted} files converted.`;
+  if ("saved_percent" in data) {
+    return data.saved_percent > 0
+      ? `${formatSize(data.before_bytes)} → ${formatSize(data.after_bytes)}, ${data.saved_percent}% smaller.`
+      : "This PDF is already as small as this tool can make it.";
+  }
+  return "Done.";
+}
 
-  const formData = new FormData();
-  formData.append('file', selectedFile);
-  formData.append('target_format', target);
-
+async function run() {
+  const request = buildRequest();
+  if (!request) return;
+  const name = files.length > 1 ? `${files.length} files` : files[0].name;
+  busy = true;
+  setStatus(files.length > 1 ? `Working on ${files.length} files…` : "Working…");
+  render();
   try {
-    const res = await fetch(`${API_BASE}/api/convert`, { method: 'POST', body: formData });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Conversion failed");
-
-    const via = data.method === "ai_fallback" ? " (via AI-generated script)" : "";
-    statusEl.className = "status success";
-    statusEl.innerHTML = `✅ Done${via}. <a class="download-link" href="${API_BASE}${data.download_url}">Download result</a>`;
+    const res = await fetch(request.url, { method: "POST", body: request.body });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error([data.error || `Server error (${res.status})`, ...(data.details || [])].join(" · "));
+    setStatus(summary(data), "success", el("a", { href: data.download_url, textContent: "Download" }));
+    saveHistory([{ name, label: request.label, url: data.download_url, at: Date.now() }, ...loadHistory()]);
   } catch (e) {
-    statusEl.className = "status error";
-    statusEl.textContent = "❌ " + e.message;
+    setStatus(e instanceof TypeError ? "Cannot reach the server. Check your connection." : e.message, "error");
   } finally {
-    convertBtn.disabled = false;
+    busy = false;
+    render();
   }
+}
+
+function loadHistory() {
+  try {
+    const items = JSON.parse(localStorage.getItem(HISTORY_KEY)) || [];
+    return items.filter((h) => Date.now() - h.at < HISTORY_TTL_MS && String(h.url).startsWith("/api/download/"));
+  } catch { return []; }
+}
+
+function saveHistory(items) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, 10))); } catch { /* private mode */ }
+  renderHistory();
+}
+
+function renderHistory() {
+  const items = loadHistory();
+  $("history").hidden = !items.length;
+  $("historyList").replaceChildren(...items.map((h) => el("li", {},
+    el("span", { className: "name", textContent: h.name }),
+    el("span", { className: "meta", textContent: h.label }),
+    el("a", { href: h.url, textContent: "Download" }))));
+}
+
+$("dropzone").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
+// Listen on the whole page so a near miss does not make the browser open the file.
+document.addEventListener("dragover", (e) => { e.preventDefault(); $("dropzone").classList.add("dragover"); });
+document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("dropzone").classList.remove("dragover"); });
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  $("dropzone").classList.remove("dragover");
+  addFiles(e.dataTransfer.files);
 });
+$("tabConvert").onclick = () => switchMode("convert");
+$("tabPdf").onclick = () => switchMode("pdf");
+$("pdfTool").onchange = () => { setStatus(""); render(); };
+$("runBtn").onclick = run;
+$("clearHistory").onclick = () => saveHistory([]);
+
+render();
+renderHistory();
+loadFormats();
 </script>
 </body>
 </html>

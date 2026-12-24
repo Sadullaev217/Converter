@@ -5,10 +5,19 @@ install. Each function takes concrete paths and returns the output path, so
 they're easy to unit-test without the Flask layer.
 """
 
+import shutil
 import zipfile
 from pathlib import Path
 
 import fitz  # PyMuPDF
+
+
+def _open(path):
+    doc = fitz.open(path)
+    if doc.needs_pass:
+        doc.close()
+        raise ValueError("PDF is password-protected; remove the password first")
+    return doc
 
 
 def merge_pdfs(src_paths, out_path: Path) -> Path:
@@ -18,7 +27,7 @@ def merge_pdfs(src_paths, out_path: Path) -> Path:
     out = fitz.open()
     try:
         for p in src_paths:
-            with fitz.open(p) as src:
+            with _open(p) as src:
                 out.insert_pdf(src)
         out.save(str(out_path), garbage=4, deflate=True)
     finally:
@@ -29,7 +38,7 @@ def merge_pdfs(src_paths, out_path: Path) -> Path:
 def split_pdf(src_path: Path, out_path: Path, ranges=None) -> Path:
     """Split a PDF into parts, zipped. `ranges` is a list of (start, end) 1-based
     inclusive page ranges; without it, every page becomes its own file."""
-    with fitz.open(src_path) as doc:
+    with _open(src_path) as doc:
         page_count = doc.page_count
         if page_count == 0:
             raise ValueError("PDF has no pages")
@@ -65,7 +74,7 @@ def rotate_pdf(src_path: Path, out_path: Path, angle: int) -> Path:
     """Rotate every page by angle (must be a multiple of 90)."""
     if angle % 90 != 0:
         raise ValueError("Rotation angle must be a multiple of 90")
-    with fitz.open(src_path) as doc:
+    with _open(src_path) as doc:
         for page in doc:
             page.set_rotation((page.rotation + angle) % 360)
         doc.save(str(out_path), garbage=4, deflate=True)
@@ -73,17 +82,13 @@ def rotate_pdf(src_path: Path, out_path: Path, angle: int) -> Path:
 
 
 def compress_pdf(src_path: Path, out_path: Path):
-    """Shrink a PDF: drop unused objects and deflate streams/images/fonts.
+    """Shrink a PDF: downsample images above 150 dpi, re-encode them as JPEG and
+    drop unused objects. Keeps the original when that would make it bigger.
     Returns (out_path, before_bytes, after_bytes)."""
     before = src_path.stat().st_size
-    with fitz.open(src_path) as doc:
-        doc.save(
-            str(out_path),
-            garbage=4,
-            deflate=True,
-            deflate_images=True,
-            deflate_fonts=True,
-            clean=True,
-        )
-    after = out_path.stat().st_size
-    return out_path, before, after
+    with _open(src_path) as doc:
+        doc.rewrite_images(dpi_threshold=160, dpi_target=150, quality=75)
+        doc.save(str(out_path), garbage=4, deflate=True, deflate_fonts=True, use_objstms=1)
+    if out_path.stat().st_size >= before:
+        shutil.copyfile(src_path, out_path)
+    return out_path, before, out_path.stat().st_size

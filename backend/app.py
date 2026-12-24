@@ -41,28 +41,39 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
 from ai_fallback import ai_convert
+import ocr
 import pdf_tools
 
 app = Flask(__name__, static_folder="../frontend", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", 25)) * 1024 * 1024
 CORS(app)
 
-# Per-IP rate limiting: this endpoint does real conversion work, so a public
-# deployment needs a basic abuse guard. Degrades gracefully if the package
-# isn't installed (local dev) or limits are disabled via env.
+# Per-IP rate limiting, applied only to endpoints that do conversion work. It
+# must not cover "/" or /api/formats: hosts poll those as a health check, and
+# answering 429 there gets the service marked unhealthy.
 RATE_LIMITS = os.environ.get("RATE_LIMITS", "60 per hour;10 per minute")
+
+
+def client_ip():
+    """Render fronts apps with a proxy, so remote_addr is the proxy's and every
+    visitor would share one limit. The header is only trusted on Render, since
+    anywhere else a client could forge it."""
+    forwarded = request.headers.get("CF-Connecting-IP") if os.environ.get("RENDER") else None
+    return forwarded or request.remote_addr or "unknown"
+
+
+def rate_limited(view):
+    return view
+
+
 try:
     from flask_limiter import Limiter
-    from flask_limiter.util import get_remote_address
 
-    limiter = Limiter(
-        get_remote_address,
-        app=app,
-        default_limits=[l.strip() for l in RATE_LIMITS.split(";") if l.strip()] if RATE_LIMITS else [],
-        storage_uri="memory://",
-    )
+    if RATE_LIMITS:
+        limiter = Limiter(client_ip, app=app, storage_uri="memory://")
+        rate_limited = limiter.shared_limit(RATE_LIMITS, scope="conversions")
 except ImportError:
-    limiter = None
+    app.logger.warning("flask-limiter is not installed; rate limiting is off")
 
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "converter_uploads"
 OUTPUT_DIR = Path(tempfile.gettempdir()) / "converter_outputs"
@@ -71,6 +82,7 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 # On ephemeral hosts (Render etc.) converted files pile up in a temp dir;
 # drop anything older than this so the disk doesn't slowly fill.
+MAX_BATCH_FILES = int(os.environ.get("MAX_BATCH_FILES", 20))
 OUTPUT_TTL_SECONDS = int(os.environ.get("OUTPUT_TTL_SECONDS", 3600))
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -126,6 +138,8 @@ def cleanup_dir(directory: Path, ttl: int = OUTPUT_TTL_SECONDS) -> None:
                 pass
     except OSError:
         pass
+
+
 PDF_TO_DOCX_SCRIPT = REPO_ROOT / "scripts" / "pdf-to-docx.js"
 
 IMAGE_FORMATS = {"png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"}
@@ -142,6 +156,8 @@ SUPPORTED_ROUTES = {
     ("docx", "pdf"): "docx_to_pdf",
     ("txt", "pdf"): "txt_to_pdf",
 }
+if ocr.available():
+    SUPPORTED_ROUTES.update({(s, "txt"): "image_to_text" for s in IMAGE_FORMATS})
 
 
 def ext_of(filename: str) -> str:
@@ -158,6 +174,11 @@ def too_large(_e):
     return jsonify({"error": f"File too large (limit is {limit_mb} MB)"}), 413
 
 
+@app.errorhandler(429)
+def too_many_requests(_e):
+    return jsonify({"error": "Too many conversions, please wait a minute and try again"}), 429
+
+
 @app.route("/", methods=["GET"])
 def home():
     return app.send_static_file("index.html")
@@ -168,10 +189,12 @@ def formats():
     """Tell the frontend what conversions are currently possible."""
     routes = sorted([f"{s}->{t}" for (s, t) in SUPPORTED_ROUTES])
     ai_enabled = bool(os.environ.get("GEMINI_API_KEY"))
-    return jsonify({"routes": routes, "ai_fallback_enabled": ai_enabled})
+    return jsonify({"routes": routes, "ai_fallback_enabled": ai_enabled,
+                    "ocr_enabled": ocr.available(), "max_batch_files": MAX_BATCH_FILES})
 
 
 @app.route("/api/convert", methods=["POST"])
+@rate_limited
 def convert():
     cleanup_dir(OUTPUT_DIR)
     cleanup_dir(UPLOAD_DIR)
@@ -194,24 +217,8 @@ def convert():
     file.save(src_path)
 
     if route_key in SUPPORTED_ROUTES:
-        engine = SUPPORTED_ROUTES[route_key]
         try:
-            if engine == "image":
-                out_path = _convert_image(src_path, job_id, target_format)
-            elif engine == "pdf_to_text":
-                out_path = _pdf_to_text(src_path, job_id)
-            elif engine == "pdf_to_images":
-                out_path = _pdf_to_images_zip(src_path, job_id)
-            elif engine == "pdf_to_docx":
-                out_path = _pdf_to_docx(src_path, job_id)
-            elif engine == "docx_to_text":
-                out_path = _docx_to_text(src_path, job_id)
-            elif engine == "docx_to_pdf":
-                out_path = _docx_to_pdf(src_path, job_id)
-            elif engine == "txt_to_pdf":
-                out_path = _txt_to_pdf(src_path, job_id)
-            else:
-                return jsonify({"error": "Engine not implemented"}), 500
+            out_path = run_builtin_conversion(src_path, job_id, source_ext, target_format)
         except Exception as e:
             return jsonify({"error": f"Conversion failed: {e}"}), 500
         finally:
@@ -245,6 +252,89 @@ def convert():
     })
 
 
+@app.route("/api/convert/batch", methods=["POST"])
+@rate_limited
+def convert_batch():
+    """Convert many files to one target format, returned as a single .zip.
+
+    Files that can't be converted are recorded in `_errors.txt` inside the zip
+    rather than failing the whole batch. Only built-in routes are used (the AI
+    fallback is too slow/costly to run per-file in a batch)."""
+    cleanup_dir(OUTPUT_DIR)
+    cleanup_dir(UPLOAD_DIR)
+
+    files = [f for f in request.files.getlist("files") if f and f.filename]
+    if not files:
+        return jsonify({"error": "No files uploaded"}), 400
+    if len(files) > MAX_BATCH_FILES:
+        return jsonify({"error": f"Too many files (limit is {MAX_BATCH_FILES})"}), 400
+    target_format = request.form.get("target_format", "").lower().strip()
+    if not SAFE_EXT_RE.match(target_format):
+        return jsonify({"error": "Invalid or missing target_format"}), 400
+
+    batch_id = str(uuid.uuid4())[:8]
+    out_path = OUTPUT_DIR / f"{batch_id}.zip"
+    used_names = set()
+    errors = []
+    converted = 0
+
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i, f in enumerate(files):
+            source_ext = ext_of(f.filename or "")
+            stem = _safe_stem(f.filename, i)
+            if not SAFE_EXT_RE.match(source_ext):
+                errors.append(f"{f.filename}: invalid file extension")
+                continue
+            item_id = f"{batch_id}_{i}"
+            src = UPLOAD_DIR / f"{item_id}.{source_ext}"
+            f.save(src)
+            try:
+                produced = run_builtin_conversion(src, item_id, source_ext, target_format)
+                # Use the real output suffix: pdf -> png yields a .zip of pages.
+                arcname = _unique_name(f"{stem}{produced.suffix}", used_names)
+                zf.write(produced, arcname)
+                converted += 1
+                _cleanup_paths([produced])
+            except Exception as e:
+                errors.append(f"{f.filename}: {e}")
+            finally:
+                src.unlink(missing_ok=True)
+        if errors:
+            zf.writestr("_errors.txt", "\n".join(errors))
+
+    if converted == 0:
+        out_path.unlink(missing_ok=True)
+        return jsonify({"error": "No files could be converted", "details": errors}), 400
+
+    return jsonify({
+        "job_id": batch_id,
+        "download_url": f"/api/download/{out_path.name}",
+        "converted": converted,
+        "failed": len(errors),
+    })
+
+
+def _safe_stem(filename: str, index: int) -> str:
+    """A filesystem-safe base name for a converted file inside the zip."""
+    stem = (filename or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    stem = stem.rsplit(".", 1)[0] if "." in stem else stem
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+    return stem[:80] or f"file_{index + 1}"
+
+
+def _unique_name(name: str, used: set) -> str:
+    if name not in used:
+        used.add(name)
+        return name
+    stem, dot, ext = name.rpartition(".")
+    n = 2
+    while f"{stem}_{n}{dot}{ext}" in used:
+        n += 1
+    unique = f"{stem}_{n}{dot}{ext}"
+    used.add(unique)
+    return unique
+
+
 @app.route("/api/download/<filename>", methods=["GET"])
 def download(filename):
     path = OUTPUT_DIR / filename
@@ -258,11 +348,12 @@ def download(filename):
 def _save_pdf_uploads(files):
     """Validate each upload is a .pdf and save it under a fresh job id.
     Returns (job_id, [saved_paths]). Raises ValueError on a bad extension."""
+    for f in files:
+        if ext_of(f.filename or "") != "pdf":
+            raise ValueError(f"'{f.filename}' is not a .pdf file")
     job_id = str(uuid.uuid4())[:8]
     saved = []
     for i, f in enumerate(files):
-        if ext_of(f.filename or "") != "pdf":
-            raise ValueError(f"'{f.filename}' is not a .pdf file")
         p = UPLOAD_DIR / f"{job_id}_{i}.pdf"
         f.save(p)
         saved.append(p)
@@ -274,6 +365,7 @@ def _download_payload(out_path):
 
 
 @app.route("/api/pdf/merge", methods=["POST"])
+@rate_limited
 def pdf_merge():
     cleanup_dir(OUTPUT_DIR)
     cleanup_dir(UPLOAD_DIR)
@@ -294,6 +386,7 @@ def pdf_merge():
 
 
 @app.route("/api/pdf/split", methods=["POST"])
+@rate_limited
 def pdf_split():
     cleanup_dir(OUTPUT_DIR)
     cleanup_dir(UPLOAD_DIR)
@@ -314,6 +407,7 @@ def pdf_split():
 
 
 @app.route("/api/pdf/rotate", methods=["POST"])
+@rate_limited
 def pdf_rotate():
     cleanup_dir(OUTPUT_DIR)
     cleanup_dir(UPLOAD_DIR)
@@ -337,6 +431,7 @@ def pdf_rotate():
 
 
 @app.route("/api/pdf/compress", methods=["POST"])
+@rate_limited
 def pdf_compress():
     cleanup_dir(OUTPUT_DIR)
     cleanup_dir(UPLOAD_DIR)
@@ -380,15 +475,39 @@ def _parse_ranges(raw):
         part = part.strip()
         if not part:
             continue
-        if "-" in part:
-            a, _, b = part.partition("-")
-            ranges.append((int(a), int(b)))
-        else:
-            ranges.append((int(part), int(part)))
+        match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part)
+        if not match:
+            raise ValueError(f"'{part}' is not a page range; use a form like 1-3,5")
+        start = int(match[1])
+        ranges.append((start, int(match[2] or start)))
     return ranges or None
 
 
 # ---------------- Conversion engines ----------------
+
+def run_builtin_conversion(src_path: Path, job_id: str, source_ext: str, target_format: str) -> Path:
+    """Dispatch to the right built-in engine for a (source, target) pair.
+    Returns the output path. Raises ValueError for an unsupported pair and
+    other exceptions on engine failure. Shared by /api/convert and the batch
+    endpoint so they can't drift apart."""
+    engine = SUPPORTED_ROUTES.get((source_ext, target_format))
+    if engine is None:
+        raise ValueError(f"Conversion {source_ext} -> {target_format} not supported")
+    dispatch = {
+        "image": lambda: _convert_image(src_path, job_id, target_format),
+        "pdf_to_text": lambda: _pdf_to_text(src_path, job_id),
+        "pdf_to_images": lambda: _pdf_to_images_zip(src_path, job_id),
+        "pdf_to_docx": lambda: _pdf_to_docx(src_path, job_id),
+        "docx_to_text": lambda: _docx_to_text(src_path, job_id),
+        "docx_to_pdf": lambda: _docx_to_pdf(src_path, job_id),
+        "txt_to_pdf": lambda: _txt_to_pdf(src_path, job_id),
+        "image_to_text": lambda: _image_to_text(src_path, job_id),
+    }
+    fn = dispatch.get(engine)
+    if fn is None:
+        raise RuntimeError(f"Engine '{engine}' not implemented")
+    return fn()
+
 
 def _convert_image(src_path: Path, job_id: str, target_format: str) -> Path:
     img = Image.open(src_path)
@@ -402,9 +521,13 @@ def _convert_image(src_path: Path, job_id: str, target_format: str) -> Path:
 
 def _pdf_to_text(src_path: Path, job_id: str) -> Path:
     out_path = OUTPUT_DIR / f"{job_id}.txt"
-    doc = fitz.open(src_path)
-    text = "\n".join(page.get_text() for page in doc)
-    out_path.write_text(text, encoding="utf-8")
+    out_path.write_text("\n".join(ocr.pdf_page_texts(src_path)), encoding="utf-8")
+    return out_path
+
+
+def _image_to_text(src_path: Path, job_id: str) -> Path:
+    out_path = OUTPUT_DIR / f"{job_id}.txt"
+    out_path.write_text(ocr.image_to_text(src_path), encoding="utf-8")
     return out_path
 
 
@@ -425,6 +548,9 @@ def _pdf_to_docx(src_path: Path, job_id: str) -> Path:
     the Node structural-rebuild tool (cleaner/editable, but reflowed) when
     LibreOffice isn't installed."""
     out_path = OUTPUT_DIR / f"{job_id}.docx"
+    if ocr.available() and ocr.is_scanned_pdf(src_path):
+        ocr.scanned_pdf_to_docx(src_path, out_path)
+        return out_path
     if SOFFICE:
         try:
             soffice_convert(src_path, out_path, "docx", infilter="writer_pdf_import")

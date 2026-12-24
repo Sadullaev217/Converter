@@ -4,6 +4,7 @@
 # System tools always installed:
 #   - Node.js   -> runs scripts/pdf-to-docx.js (the PDF -> DOCX rebuild)
 #   - Poppler   -> pdfimages / pdftotext / pdftohtml used by that tool
+#   - Tesseract English data -> OCR (the engine itself ships inside PyMuPDF)
 #
 # LibreOffice (for high-fidelity docx<->pdf and layout-accurate pdf->docx) is
 # OPT-IN: it's ~400MB on disk and needs ~300-500MB RAM to run, which does NOT
@@ -19,7 +20,7 @@ FROM python:3.12-slim-bookworm
 ARG INSTALL_LIBREOFFICE=false
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates gnupg poppler-utils \
+    && apt-get install -y --no-install-recommends curl ca-certificates gnupg poppler-utils tesseract-ocr-eng \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && if [ "$INSTALL_LIBREOFFICE" = "true" ]; then \
@@ -48,6 +49,7 @@ COPY . .
 # Render (and most PaaS) inject PORT; default to 5050 for local `docker run`.
 ENV PORT=5050 \
     HOST=0.0.0.0 \
+    TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata \
     PYTHONUNBUFFERED=1
 EXPOSE 5050
 

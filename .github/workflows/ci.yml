@@ -2,36 +2,56 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
     branches: [main]
 
+env:
+  TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
+
 jobs:
   test:
-    name: Node tests (pdf-to-docx)
+    name: Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Poppler (pdfimages/pdftotext/pdftohtml)
-        run: sudo apt-get update && sudo apt-get install -y poppler-utils
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Set up Python (for the test fixture)
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Generate the test fixture PDF
-        run: |
-          python -m pip install --quiet reportlab pillow
-          python tests/fixtures/make_sample_pdf.py
-
-      - name: Run tests
+      - name: Install Poppler and OCR data
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr-eng
+      - run: npm ci
+      - run: pip install --quiet -r backend/requirements.txt
+      - name: Node tests
         run: npm test
+      - name: Check OCR is available, so its tests cannot be skipped
+        working-directory: backend
+        run: python -c "import ocr; assert ocr.available()"
+      - name: Python tests
+        working-directory: backend
+        run: python -m unittest -v
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t converter .
+      - name: Start with the memory of a free instance
+        run: |
+          docker run -d --name app --memory 512m --memory-swap 512m -e PORT=10000 -p 10000:10000 converter
+          curl --retry 20 --retry-delay 1 --retry-all-errors -fsS localhost:10000/api/formats | tee /tmp/formats.json
+          grep -q '"ocr_enabled":true' /tmp/formats.json
+      - name: Convert through the container
+        run: |
+          for target in docx txt png; do
+            url=$(curl -fsS -F file=@tests/fixtures/sample.pdf -F target_format=$target localhost:10000/api/convert | jq -r .download_url)
+            curl -fsS -o "/tmp/out.$target" "localhost:10000$url"
+            test -s "/tmp/out.$target"
+          done
+          unzip -t /tmp/out.docx
+          docker inspect app --format 'running={{.State.Running}} oom={{.State.OOMKilled}}' | grep 'running=true oom=false'
+      - if: always()
+        run: docker logs app; docker stats --no-stream app
