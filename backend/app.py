@@ -174,6 +174,15 @@ def too_large(_e):
     return jsonify({"error": f"File too large (limit is {limit_mb} MB)"}), 413
 
 
+def error_for_user(e: Exception):
+    """(message, status) for a failed conversion. ValueErrors are written for the
+    user; library errors can contain server paths, so those only go to the log."""
+    if isinstance(e, ValueError):
+        return str(e), 400
+    app.logger.error("Conversion failed", exc_info=e)
+    return "This file could not be processed. It may be damaged or not really of this type.", 422
+
+
 @app.errorhandler(429)
 def too_many_requests(_e):
     return jsonify({"error": "Too many conversions, please wait a minute and try again"}), 429
@@ -220,7 +229,8 @@ def convert():
         try:
             out_path = run_builtin_conversion(src_path, job_id, source_ext, target_format)
         except Exception as e:
-            return jsonify({"error": f"Conversion failed: {e}"}), 500
+            message, status = error_for_user(e)
+            return jsonify({"error": message}), status
         finally:
             src_path.unlink(missing_ok=True)
 
@@ -296,7 +306,7 @@ def convert_batch():
                 converted += 1
                 _cleanup_paths([produced])
             except Exception as e:
-                errors.append(f"{f.filename}: {e}")
+                errors.append(f"{f.filename}: {error_for_user(e)[0]}")
             finally:
                 src.unlink(missing_ok=True)
         if errors:
@@ -376,10 +386,9 @@ def pdf_merge():
     try:
         job_id, saved = _save_pdf_uploads(files)
         out = pdf_tools.merge_pdfs(saved, OUTPUT_DIR / f"{job_id}.pdf")
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
     except Exception as e:
-        return jsonify({"error": f"Merge failed: {e}"}), 500
+        message, status = error_for_user(e)
+        return jsonify({"error": message}), status
     finally:
         _cleanup_paths(saved)
     return _download_payload(out)
@@ -397,10 +406,9 @@ def pdf_split():
         ranges = _parse_ranges(request.form.get("ranges", ""))
         job_id, saved = _save_pdf_uploads([request.files["file"]])
         out = pdf_tools.split_pdf(saved[0], OUTPUT_DIR / f"{job_id}.zip", ranges)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
     except Exception as e:
-        return jsonify({"error": f"Split failed: {e}"}), 500
+        message, status = error_for_user(e)
+        return jsonify({"error": message}), status
     finally:
         _cleanup_paths(saved)
     return _download_payload(out)
@@ -421,10 +429,9 @@ def pdf_rotate():
     try:
         job_id, saved = _save_pdf_uploads([request.files["file"]])
         out = pdf_tools.rotate_pdf(saved[0], OUTPUT_DIR / f"{job_id}.pdf", angle)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
     except Exception as e:
-        return jsonify({"error": f"Rotate failed: {e}"}), 500
+        message, status = error_for_user(e)
+        return jsonify({"error": message}), status
     finally:
         _cleanup_paths(saved)
     return _download_payload(out)
@@ -441,10 +448,9 @@ def pdf_compress():
     try:
         job_id, saved = _save_pdf_uploads([request.files["file"]])
         out, before, after = pdf_tools.compress_pdf(saved[0], OUTPUT_DIR / f"{job_id}.pdf")
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
     except Exception as e:
-        return jsonify({"error": f"Compress failed: {e}"}), 500
+        message, status = error_for_user(e)
+        return jsonify({"error": message}), status
     finally:
         _cleanup_paths(saved)
     saved_pct = round((1 - after / before) * 100, 1) if before else 0

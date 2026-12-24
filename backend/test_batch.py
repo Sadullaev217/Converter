@@ -80,6 +80,18 @@ class BatchTest(unittest.TestCase):
         r = self.post([("../../evil.png", _image())], "jpg")
         self.assertEqual(self.open_zip(r).namelist(), ["evil.jpg"])
 
+    def test_errors_do_not_reveal_server_paths(self):
+        uploads = str(app_module.UPLOAD_DIR.name)
+        for url, name in (("/api/convert", "x.png"), ("/api/convert", "x.docx"), ("/api/pdf/rotate", "x.pdf")):
+            r = self.client.post(
+                url,
+                data={"file": (io.BytesIO(b"junk"), name), "target_format": "jpg" if name == "x.png" else "txt"},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(r.status_code, 422, url)
+            self.assertNotIn(uploads, r.get_json()["error"])
+        self.assertNotIn(uploads, " ".join(self.post([("x.png", b"junk")], "jpg").get_json()["details"]))
+
     def test_missing_files_or_target_returns_400(self):
         self.assertEqual(self.post([], "jpg").status_code, 400)
         self.assertEqual(self.post([("a.png", _image())], None).status_code, 400)

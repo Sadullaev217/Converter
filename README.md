@@ -65,7 +65,7 @@ Running headers, footers and `Page N of M` lines that repeat across pages
 are detected and dropped so they don't leak into the body, and a logo
 repeated in the header/footer of every page is dropped the same way. A PDF
 with no extractable text layer (a scan) is detected and the tool prints a
-warning — it still embeds the page images, but there's no built-in OCR.
+warning. The CLI only embeds the page images; the web app can run OCR on them.
 
 It's tuned for the common case — a text-plus-screenshots technical document
 — not exotic multi-column or rotated layouts.
@@ -151,7 +151,19 @@ golden end-to-end test that runs the real CLI on `tests/fixtures/sample.pdf`
 and asserts the produced `.docx` is a valid OOXML package with the expected
 headings, lists, table, code, callout and embedded image. The unit tests
 need nothing extra; the e2e test needs Poppler on PATH and skips itself if
-it's missing. CI runs the whole suite on every push (`.github/workflows/ci.yml`).
+it's missing.
+
+The backend has its own suite:
+
+```bash
+cd backend
+python -m unittest
+```
+
+The OCR tests are skipped when Tesseract's language data is missing. CI
+(`.github/workflows/ci.yml`) installs it and runs both suites on every push. It
+also builds the Docker image, starts it with 512 MB of memory and converts a PDF
+through it.
 
 To regenerate the fixture PDF (needs `reportlab` + `pillow`):
 
@@ -181,12 +193,20 @@ That's two deliberately different takes on PDF → Word: the web app favors
 | From | To |
 |---|---|
 | png, jpg, jpeg, webp, bmp, gif, tiff | any of the others |
-| pdf | txt (extracted text) |
+| the same image formats | txt (OCR) |
+| pdf | txt (scanned pages go through OCR) |
 | pdf | png (one image per page, zipped) |
-| **pdf** | **docx (layout-accurate via LibreOffice; falls back to the editable rebuild above)** |
+| **pdf** | **docx (layout-accurate via LibreOffice; falls back to the editable rebuild above; scans go through OCR)** |
 | docx | txt |
 | docx | pdf (high-fidelity via LibreOffice — layout, fonts, images, tables preserved) |
 | txt | pdf |
+
+Select several files and they come back as one `.zip`. If some of them fail, the
+rest are still converted and `_errors.txt` in the zip lists the reasons.
+
+The PDF tools tab merges, splits, rotates and compresses PDFs. Compressing
+re-encodes images above 150 dpi as JPEG, so it does little for PDFs that are
+mostly text.
 
 All conversions run locally, no external API calls, no API keys needed
 (there's an optional Gemini-backed AI fallback for unsupported pairs, off
@@ -200,9 +220,7 @@ pip install -r requirements.txt
 python3 app.py
 ```
 
-This starts the API on `http://127.0.0.1:5050`. Then open
-`frontend/index.html` directly in your browser — it's a static page that
-calls the API, no server needed for it.
+Open `http://127.0.0.1:5050`. Flask serves the page and the API together.
 
 The server binds to localhost only by default (the optional AI fallback
 executes generated code, so it shouldn't be network-reachable without
@@ -214,6 +232,35 @@ variable:
 | `HOST` | `127.0.0.1` | Set to `0.0.0.0` to expose it on the network (do this deliberately). |
 | `PORT` | `5050` | API port. |
 | `MAX_UPLOAD_MB` | `25` | Upload size limit; oversized uploads get a clean 413. |
+| `MAX_BATCH_FILES` | `20` | Most files accepted in one batch. |
+| `RATE_LIMITS` | `60 per hour;10 per minute` | Conversions allowed per visitor. Empty turns limits off. |
+| `TESSDATA_PREFIX` | found automatically | Folder with Tesseract language data. Without it, OCR is off. |
+| `OCR_LANGUAGE` | `eng` | Tesseract language, or several as `eng+fra`. |
+| `OCR_MAX_PAGES` | `30` | Most scanned pages accepted per PDF. |
+
+OCR needs no extra Python package, because PyMuPDF includes the Tesseract engine.
+It only needs the language data: `apt-get install tesseract-ocr-eng` on
+Debian/Ubuntu, or any Tesseract install on Windows and macOS.
+
+### API
+
+Each call returns JSON with a `download_url`, or an `error` message and a 4xx
+status. Results are deleted after an hour.
+
+| Endpoint | Form fields |
+|---|---|
+| `GET /api/formats` | none; lists the supported conversions |
+| `POST /api/convert` | `file`, `target_format` |
+| `POST /api/convert/batch` | `files` (repeated), `target_format` |
+| `POST /api/pdf/merge` | `files` (repeated, in order) |
+| `POST /api/pdf/split` | `file`, optional `ranges` such as `1-3,5` |
+| `POST /api/pdf/rotate` | `file`, `angle` (a multiple of 90) |
+| `POST /api/pdf/compress` | `file` |
+
+```bash
+curl -F file=@report.pdf -F target_format=docx http://127.0.0.1:5050/api/convert
+curl -OJ http://127.0.0.1:5050/api/download/<name from download_url>
+```
 
 **Important:** since the `pdf → docx` route shells out to
 `scripts/pdf-to-docx.js` with `--no-verify`, start `python3 app.py` from a
@@ -288,7 +335,8 @@ Public-deployment behavior (all overridable by env var, see `render.yaml`):
 - **Localhost-safe AI fallback stays off**: `GEMINI_API_KEY` is left unset, so
   the code-executing fallback is disabled.
 - **Per-IP rate limiting** via `flask-limiter` (`RATE_LIMITS`, default
-  `60 per hour;10 per minute`; empty string disables it).
+  `60 per hour;10 per minute`; empty string disables it). It covers only the
+  conversion endpoints, so health checks on `/api/formats` are never refused.
 - **Upload cap** (`MAX_UPLOAD_MB`, default 25) and **auto-cleanup** of converted
   files older than `OUTPUT_TTL_SECONDS` (default 3600) so the disk doesn't fill.
 
@@ -311,5 +359,8 @@ Notes / further hardening:
   `extractImages`, `extractText`, `layoutInfo` (font/geometry), `parseDocument`
   (the document model), `buildDocx` (docx-js assembly), `verify`, `cli`
 - `tests/` — `node:test` unit + golden e2e tests, with `fixtures/`
-- `backend/app.py` — Flask API + all conversion engines
-- `frontend/index.html` — drag-and-drop UI, talks to the API
+- `backend/app.py` — Flask API and conversion engines
+- `backend/pdf_tools.py` — merge, split, rotate, compress
+- `backend/ocr.py` — OCR for scanned PDFs and images
+- `backend/test_*.py` — backend tests
+- `frontend/index.html` — the web page
