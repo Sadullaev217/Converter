@@ -24,11 +24,5 @@ services:
         value: "60 per hour;10 per minute"
       # NOTE: GEMINI_API_KEY is intentionally unset, so the AI fallback
       # (which executes generated code) stays disabled on the public instance.
-      #
-      # LibreOffice (high-fidelity docx<->pdf, layout-accurate pdf->docx) is
-      # OFF here because it does not fit the free 512MB plan. To enable it:
-      #   1. use a plan with >= 1GB RAM (free/Starter are 512MB),
-      #   2. add the Docker build argument INSTALL_LIBREOFFICE=true, and
-      #   3. set WEB_CONCURRENCY=1 (below) so a conversion doesn't OOM.
-      # - key: WEB_CONCURRENCY
-      #   value: "1"
+      # Leave WEB_CONCURRENCY unset: each extra worker could start its own
+      # LibreOffice, and two do not fit in 512 MB.

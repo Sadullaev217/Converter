@@ -11,7 +11,8 @@ from pathlib import Path
 
 import docx
 import fitz  # PyMuPDF
-from PIL import Image
+
+import images
 
 LANGUAGE = os.environ.get("OCR_LANGUAGE", "eng")
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", 30))
@@ -46,11 +47,10 @@ def _ocr_pixmap(pix) -> str:
 
 
 def image_to_text(src_path: Path) -> str:
-    with Image.open(src_path) as img:
-        img = img.convert("RGB")
-        img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-        buf = io.BytesIO()
-        img.save(buf, "PNG")
+    img = images.open_upright(src_path).convert("RGB")
+    img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
     return _ocr_pixmap(fitz.Pixmap(buf.getvalue()))
 
 

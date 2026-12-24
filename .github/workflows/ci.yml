@@ -20,15 +20,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Poppler and OCR data
-        run: sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr-eng
+      - name: Install Poppler, OCR data and LibreOffice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr-eng \
+            libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui
       - run: npm ci
       - run: pip install --quiet -r backend/requirements.txt
       - name: Node tests
         run: npm test
-      - name: Check OCR is available, so its tests cannot be skipped
+      - name: Check OCR and LibreOffice are available, so their tests cannot be skipped
         working-directory: backend
-        run: python -c "import ocr; assert ocr.available()"
+        run: python -c "import ocr, office; assert ocr.available() and office.available()"
       - name: Python tests
         working-directory: backend
         run: python -m unittest -v
@@ -39,19 +42,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t converter .
-      - name: Start with the memory of a free instance
+      - name: Start with the limits of a free instance
         run: |
-          docker run -d --name app --memory 512m --memory-swap 512m -e PORT=10000 -p 10000:10000 converter
-          curl --retry 20 --retry-delay 1 --retry-all-errors -fsS localhost:10000/api/formats | tee /tmp/formats.json
+          docker run -d --name app --memory 512m --memory-swap 512m --cpus 0.1 -e PORT=10000 -e RATE_LIMITS= -p 10000:10000 converter
+          curl --retry 90 --retry-delay 1 --retry-all-errors -fsS localhost:10000/api/formats | tee /tmp/formats.json
           grep -q '"ocr_enabled":true' /tmp/formats.json
       - name: Convert through the container
         run: |
-          for target in docx txt png; do
-            url=$(curl -fsS -F file=@tests/fixtures/sample.pdf -F target_format=$target localhost:10000/api/convert | jq -r .download_url)
-            curl -fsS -o "/tmp/out.$target" "localhost:10000$url"
-            test -s "/tmp/out.$target"
-          done
-          unzip -t /tmp/out.docx
+          report=""
+          convert() { # file, target
+            start=$(date +%s)
+            url=$(curl -sS -m 280 -F "file=@$1" -F "target_format=$2" localhost:10000/api/convert | tee /tmp/reply | jq -r '.download_url // empty')
+            [ -n "$url" ] || { echo "::error::$1 to $2: $(cat /tmp/reply)"; exit 1; }
+            curl -fsS -o "/tmp/out.$2" "localhost:10000$url" && test -s "/tmp/out.$2"
+            report="$report$(basename "$1") to $2: $(( $(date +%s) - start ))s; "
+          }
+          for target in docx txt png pptx xlsx; do convert tests/fixtures/sample.pdf $target; done
+          for name in docx pptx xlsx; do cp /tmp/out.$name /tmp/office.$name; convert /tmp/office.$name pdf; head -c5 /tmp/out.pdf | grep -q '%PDF-'; done
+          echo '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><text y="9">a</text></svg>' > /tmp/a.svg
+          convert /tmp/a.svg jpg
+          # Four documents at once must queue up instead of running out of memory.
+          for i in 1 2 3 4; do curl -sS -m 280 -F file=@/tmp/office.docx -F target_format=pdf localhost:10000/api/convert > /tmp/q$i & done; wait
+          grep -L download_url /tmp/q? | xargs -r cat
+          test "$(cat /tmp/q? | grep -c download_url)" -eq 4
           docker inspect app --format 'running={{.State.Running}} oom={{.State.OOMKilled}}' | grep 'running=true oom=false'
+          docker exec app sh -c 'grep "oom_kill 0" /sys/fs/cgroup/memory.events'
+          echo "::notice::${report}peak memory $(( $(docker exec app cat /sys/fs/cgroup/memory.peak) / 1048576 )) MB"
       - if: always()
         run: docker logs app; docker stats --no-stream app

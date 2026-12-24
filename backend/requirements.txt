@@ -2,7 +2,11 @@
 flask
 flask-cors
 pillow
+pillow-heif
+resvg-py
 python-docx
+python-pptx
+openpyxl
 PyMuPDF
 reportlab
 

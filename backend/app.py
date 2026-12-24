@@ -1,32 +1,21 @@
 """
-Universal Document Converter - Backend Prototype
-==================================================
-Demonstrates the core architecture for a "convert any format to any format" app:
-  1. File comes in -> we detect its category (image / document)
-  2. We route it to the right conversion engine for that category
-  3. Result is saved and a download link is returned
+Universal File Converter: Flask API.
 
-This prototype implements REAL conversions using free, open libraries:
-  - Images (png/jpg/jpeg/webp/bmp/gif/tiff) -> any of those formats        [Pillow]
-  - PDF -> plain text                                                      [PyMuPDF]
-  - PDF -> images (one PNG per page, zipped)                               [PyMuPDF]
-  - DOCX -> plain text                                                     [python-docx]
-  - DOCX -> PDF (simple text reflow, not pixel-perfect layout)             [python-docx + reportlab]
-  - TXT -> PDF                                                             [reportlab]
-  - PDF -> DOCX (structural rebuild: headings/lists/tables/images)         [scripts/pdf-to-docx.js, docx-js]
+A file comes in, SUPPORTED_ROUTES picks the engine for its (source, target)
+pair, and the result is saved for download. The engines live in:
 
-For production-grade DOCX/PPTX/XLSX <-> PDF conversion with full fidelity
-(fonts, layout, images, tables preserved exactly), swap in LibreOffice
-headless (`soffice --convert-to`) as described in the README. This prototype
-avoids that dependency so it runs anywhere without a heavy install.
+  images.py     raster formats, HEIC, SVG, ICO           [Pillow, resvg]
+  office.py     Word/PowerPoint/Excel/OpenDocument -> PDF [LibreOffice]
+                PDF -> PowerPoint, Excel                 [PyMuPDF, python-pptx, openpyxl]
+  ocr.py        scanned PDFs and photos of text          [Tesseract in PyMuPDF]
+  pdf_tools.py  merge, split, rotate, compress           [PyMuPDF]
+  scripts/pdf-to-docx.js  PDF -> Word                    [Poppler, docx-js]
 """
 
 import os
-import io
 import re
 import time
 import uuid
-import shutil
 import zipfile
 import subprocess
 from pathlib import Path
@@ -34,14 +23,15 @@ from pathlib import Path
 import tempfile
 from flask import Flask, request, send_file, jsonify, send_from_directory
 from flask_cors import CORS
-from PIL import Image
 import fitz  # PyMuPDF
 import docx
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
 from ai_fallback import ai_convert
+import images
 import ocr
+import office
 import pdf_tools
 
 app = Flask(__name__, static_folder="../frontend", static_url_path="")
@@ -87,44 +77,6 @@ OUTPUT_TTL_SECONDS = int(os.environ.get("OUTPUT_TTL_SECONDS", 3600))
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# LibreOffice (soffice) gives high-fidelity office->pdf conversion. Resolved
-# once; None means it's not installed and we fall back to a basic engine.
-_SOFFICE_FALLBACKS = [
-    r"C:\Program Files\LibreOffice\program\soffice.exe",
-    r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-]
-
-
-def find_soffice():
-    found = shutil.which("soffice") or shutil.which("soffice.exe")
-    if found:
-        return found
-    return next((p for p in _SOFFICE_FALLBACKS if os.path.exists(p)), None)
-
-
-SOFFICE = find_soffice()
-
-
-def soffice_convert(src_path: Path, out_path: Path, target_ext: str, infilter: str = None) -> None:
-    """Convert `src_path` to `target_ext` with headless LibreOffice, preserving
-    layout/fonts/images. `infilter` forces an import filter (e.g.
-    "writer_pdf_import" to open a PDF as a text document for PDF->DOCX). Each
-    call uses its own LibreOffice profile so concurrent requests don't lock."""
-    if not SOFFICE:
-        raise RuntimeError("LibreOffice (soffice) is not installed")
-    with tempfile.TemporaryDirectory() as tmp:
-        profile = (Path(tmp) / "profile").as_uri()
-        args = [SOFFICE, f"-env:UserInstallation={profile}", "--headless"]
-        if infilter:
-            args.append(f"--infilter={infilter}")
-        args += ["--convert-to", target_ext, "--outdir", tmp, str(src_path)]
-        result = subprocess.run(args, capture_output=True, text=True, timeout=120)
-        produced = Path(tmp) / f"{src_path.stem}.{target_ext}"
-        if result.returncode != 0 or not produced.exists():
-            detail = (result.stderr or result.stdout or "unknown error").strip()
-            raise RuntimeError(f"LibreOffice conversion failed: {detail}")
-        shutil.move(str(produced), str(out_path))
-
 
 def cleanup_dir(directory: Path, ttl: int = OUTPUT_TTL_SECONDS) -> None:
     """Best-effort deletion of files in `directory` older than `ttl` seconds."""
@@ -142,22 +94,24 @@ def cleanup_dir(directory: Path, ttl: int = OUTPUT_TTL_SECONDS) -> None:
 
 PDF_TO_DOCX_SCRIPT = REPO_ROOT / "scripts" / "pdf-to-docx.js"
 
-IMAGE_FORMATS = {"png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"}
-
 # Map of (source_ext, target_ext) -> which engine handles it.
 # This is the "routing table" — the heart of a multi-format converter.
 SUPPORTED_ROUTES = {
     # images -> images (any combination)
-    **{(s, t): "image" for s in IMAGE_FORMATS for t in IMAGE_FORMATS if s != t},
+    **{(s, t): "image" for s in images.INPUT_FORMATS for t in images.OUTPUT_FORMATS if s != t},
     ("pdf", "txt"): "pdf_to_text",
     ("pdf", "png"): "pdf_to_images",
     ("pdf", "docx"): "pdf_to_docx",
+    ("pdf", "pptx"): "pdf_to_pptx",
+    ("pdf", "xlsx"): "pdf_to_xlsx",
     ("docx", "txt"): "docx_to_text",
     ("docx", "pdf"): "docx_to_pdf",
     ("txt", "pdf"): "txt_to_pdf",
 }
 if ocr.available():
-    SUPPORTED_ROUTES.update({(s, "txt"): "image_to_text" for s in IMAGE_FORMATS})
+    SUPPORTED_ROUTES.update({(s, "txt"): "image_to_text" for s in images.PHOTO_FORMATS})
+if office.available():
+    SUPPORTED_ROUTES.update({(s, "pdf"): "office_to_pdf" for s in office.TO_PDF_FORMATS})
 
 
 def ext_of(filename: str) -> str:
@@ -179,6 +133,8 @@ def error_for_user(e: Exception):
     user; library errors can contain server paths, so those only go to the log."""
     if isinstance(e, ValueError):
         return str(e), 400
+    if isinstance(e, office.Busy):
+        return "The server is busy with other documents, please try again in a minute", 503
     app.logger.error("Conversion failed", exc_info=e)
     return "This file could not be processed. It may be damaged or not really of this type.", 422
 
@@ -500,12 +456,15 @@ def run_builtin_conversion(src_path: Path, job_id: str, source_ext: str, target_
     if engine is None:
         raise ValueError(f"Conversion {source_ext} -> {target_format} not supported")
     dispatch = {
-        "image": lambda: _convert_image(src_path, job_id, target_format),
+        "image": lambda: _convert_image(src_path, job_id, source_ext, target_format),
         "pdf_to_text": lambda: _pdf_to_text(src_path, job_id),
         "pdf_to_images": lambda: _pdf_to_images_zip(src_path, job_id),
         "pdf_to_docx": lambda: _pdf_to_docx(src_path, job_id),
+        "pdf_to_pptx": lambda: _pdf_to_pptx(src_path, job_id),
+        "pdf_to_xlsx": lambda: _pdf_to_xlsx(src_path, job_id),
+        "office_to_pdf": lambda: _office_to_pdf(src_path, job_id),
         "docx_to_text": lambda: _docx_to_text(src_path, job_id),
-        "docx_to_pdf": lambda: _docx_to_pdf(src_path, job_id),
+        "docx_to_pdf": lambda: _docx_to_pdf_reflow(src_path, job_id),
         "txt_to_pdf": lambda: _txt_to_pdf(src_path, job_id),
         "image_to_text": lambda: _image_to_text(src_path, job_id),
     }
@@ -515,13 +474,9 @@ def run_builtin_conversion(src_path: Path, job_id: str, source_ext: str, target_
     return fn()
 
 
-def _convert_image(src_path: Path, job_id: str, target_format: str) -> Path:
-    img = Image.open(src_path)
-    save_format = "JPEG" if target_format in ("jpg", "jpeg") else target_format.upper()
-    if save_format == "JPEG" and img.mode in ("RGBA", "P"):
-        img = img.convert("RGB")
+def _convert_image(src_path: Path, job_id: str, source_ext: str, target_format: str) -> Path:
     out_path = OUTPUT_DIR / f"{job_id}.{target_format}"
-    img.save(out_path, format=save_format)
+    images.convert(src_path, source_ext, target_format, out_path)
     return out_path
 
 
@@ -549,38 +504,46 @@ def _pdf_to_images_zip(src_path: Path, job_id: str) -> Path:
 
 
 def _pdf_to_docx(src_path: Path, job_id: str) -> Path:
-    """Layout-accurate PDF -> DOCX. LibreOffice's PDF import reproduces the
-    original's visual structure (positions, spacing, columns). Falls back to
-    the Node structural-rebuild tool (cleaner/editable, but reflowed) when
-    LibreOffice isn't installed."""
     out_path = OUTPUT_DIR / f"{job_id}.docx"
     if ocr.available() and ocr.is_scanned_pdf(src_path):
         ocr.scanned_pdf_to_docx(src_path, out_path)
-        return out_path
-    if SOFFICE:
-        try:
-            soffice_convert(src_path, out_path, "docx", infilter="writer_pdf_import")
-            if out_path.exists() and out_path.stat().st_size > 0:
-                return out_path
-        except Exception as e:
-            app.logger.warning("LibreOffice PDF import failed, falling back to rebuild: %s", e)
-    # No LibreOffice, or its PDF import is unavailable/failed -> editable rebuild.
-    _pdf_to_docx_rebuild(src_path, out_path)
+    else:
+        _rebuild_as_docx(src_path, out_path)
     return out_path
 
 
-def _pdf_to_docx_rebuild(src_path: Path, out_path: Path) -> None:
-    """Fallback: shell out to the Node CLI (scripts/pdf-to-docx.js), which
-    rebuilds the PDF as a clean, editable .docx via docx-js. Needs node +
-    Poppler on PATH."""
+def _rebuild_as_docx(src_path: Path, out_path: Path) -> None:
+    """Runs scripts/pdf-to-docx.js. Needs node and Poppler on PATH."""
     result = subprocess.run(
-        # --no-verify: the LibreOffice render-back is a human review aid, pointless per web request.
+        # --no-verify: rendering the result back is a check for people, pointless per web request.
         ["node", str(PDF_TO_DOCX_SCRIPT), str(src_path), str(out_path), "--no-verify"],
         capture_output=True, text=True, timeout=180,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "unknown error").strip()
         raise RuntimeError(f"pdf-to-docx.js failed: {detail}")
+
+
+def _pdf_to_xlsx(src_path: Path, job_id: str) -> Path:
+    """Goes through the Word rebuild, which already knows how to read tables."""
+    out_path = OUTPUT_DIR / f"{job_id}.xlsx"
+    with tempfile.TemporaryDirectory() as tmp:
+        rebuilt = Path(tmp) / "rebuilt.docx"
+        _rebuild_as_docx(src_path, rebuilt)
+        office.tables_to_xlsx(rebuilt, out_path)
+    return out_path
+
+
+def _pdf_to_pptx(src_path: Path, job_id: str) -> Path:
+    out_path = OUTPUT_DIR / f"{job_id}.pptx"
+    office.pdf_to_pptx(src_path, out_path)
+    return out_path
+
+
+def _office_to_pdf(src_path: Path, job_id: str) -> Path:
+    out_path = OUTPUT_DIR / f"{job_id}.pdf"
+    office.to_pdf(src_path, out_path)
+    return out_path
 
 
 def _docx_to_text(src_path: Path, job_id: str) -> Path:
@@ -591,21 +554,10 @@ def _docx_to_text(src_path: Path, job_id: str) -> Path:
     return out_path
 
 
-def _docx_to_pdf(src_path: Path, job_id: str) -> Path:
-    """High-fidelity docx -> pdf via LibreOffice (preserves layout, fonts,
-    images, tables). Falls back to a basic text reflow only when LibreOffice
-    isn't installed, so local dev still works without it."""
+def _docx_to_pdf_reflow(src_path: Path, job_id: str) -> Path:
+    """The document's text without layout, fonts or images. Only used when
+    LibreOffice is not installed; otherwise office_to_pdf takes this route."""
     out_path = OUTPUT_DIR / f"{job_id}.pdf"
-    if SOFFICE:
-        soffice_convert(src_path, out_path, "pdf")
-    else:
-        _docx_to_pdf_reflow(src_path, out_path)
-    return out_path
-
-
-def _docx_to_pdf_reflow(src_path: Path, out_path: Path) -> None:
-    """Fallback: dump the document's paragraph text into a PDF. No layout,
-    fonts or images - used only when LibreOffice is unavailable."""
     d = docx.Document(str(src_path))
     c = canvas.Canvas(str(out_path), pagesize=letter)
     width, height = letter
@@ -624,6 +576,7 @@ def _docx_to_pdf_reflow(src_path: Path, out_path: Path) -> None:
                 c.showPage()
                 y = height - inch
     c.save()
+    return out_path
 
 
 def _txt_to_pdf(src_path: Path, job_id: str) -> Path:
